@@ -1,0 +1,530 @@
+//! Server-side AUDENIQ B2B SDK. Credentials and tokens never belong in a
+//! browser. Writes retry automatically only through explicitly receipt-backed
+//! methods. Monetary values remain exact strings. See examples/fromband.rs.
+pub mod models;
+pub use models::*;
+use reqwest::{Client as Http, Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+use url::Url;
+use uuid::Uuid;
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+struct Inner {
+    http: Http,
+    base: Url,
+    client_id: String,
+    client_secret: String,
+    token: Mutex<Option<Token>>,
+}
+struct Token {
+    value: String,
+    until: Instant,
+}
+#[derive(Debug)]
+pub struct Error {
+    pub status: Option<u16>,
+    pub code: String,
+    pub message: String,
+    pub request_id: Option<String>,
+    pub details: Value,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for Error {}
+impl Error {
+    fn local(code: &str, message: &str) -> Self {
+        Self {
+            status: None,
+            code: code.into(),
+            message: message.into(),
+            request_id: None,
+            details: Value::Null,
+        }
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
+impl Client {
+    /// HTTPS is required except for loopback HTTP used by local integration tests.
+    pub fn new(
+        base_url: &str,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Result<Self> {
+        let mut base =
+            Url::parse(base_url).map_err(|_| Error::local("SDK_URL_INVALID", "Invalid API URL"))?;
+        let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if (base.scheme() != "https" && !(base.scheme() == "http" && local))
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || base.path().trim_end_matches('/') != "/v1/apps/b2b"
+        {
+            return Err(Error::local(
+                "SDK_URL_INVALID",
+                "Use the HTTPS /v1/apps/b2b base URL",
+            ));
+        }
+        base.set_path("/v1/apps/b2b");
+        let http = Http::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(40))
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP client unavailable"))?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                http,
+                base,
+                client_id: client_id.into(),
+                client_secret: client_secret.into(),
+                token: Mutex::new(None),
+            }),
+        })
+    }
+    fn url(&self, path: &str) -> Result<Url> {
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || path.len() > 8000
+            || path.chars().any(char::is_control)
+        {
+            return Err(Error::local("SDK_PATH_INVALID", "Use a relative API path"));
+        }
+        let url = Url::parse(&format!("{}{path}", self.inner.base))
+            .map_err(|_| Error::local("SDK_PATH_INVALID", "Invalid API path"))?;
+        if url.origin() != self.inner.base.origin()
+            || !url.path().starts_with("/v1/apps/b2b/")
+            || url.fragment().is_some()
+        {
+            return Err(Error::local(
+                "SDK_PATH_INVALID",
+                "API path escaped the configured base",
+            ));
+        }
+        Ok(url)
+    }
+    async fn token(&self) -> Result<String> {
+        let mut cached = self.inner.token.lock().await;
+        if let Some(token) = cached.as_ref().filter(|t| Instant::now() < t.until) {
+            return Ok(token.value.clone());
+        }
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "client_credentials")
+            .append_pair("client_id", &self.inner.client_id)
+            .append_pair("client_secret", &self.inner.client_secret)
+            .finish();
+        let response = self
+            .inner
+            .http
+            .post(self.url("/token")?)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| Error::local("SDK_TOKEN_TRANSPORT", "Token endpoint unavailable"))?;
+        if !response.status().is_success() {
+            return Err(Error {
+                status: Some(response.status().as_u16()),
+                ..Error::local("SDK_TOKEN_REJECTED", "OAuth client authentication failed")
+            });
+        }
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            access_token: String,
+            expires_in: u64,
+            token_type: String,
+        }
+        let reply: Reply = response
+            .json()
+            .await
+            .map_err(|_| Error::local("SDK_TOKEN_INVALID", "Invalid OAuth token response"))?;
+        if !reply.token_type.eq_ignore_ascii_case("bearer") || reply.access_token.is_empty() {
+            return Err(Error::local(
+                "SDK_TOKEN_INVALID",
+                "Invalid OAuth token type",
+            ));
+        }
+        let value = reply.access_token;
+        *cached = Some(Token {
+            value: value.clone(),
+            until: Instant::now()
+                + Duration::from_secs(reply.expires_in.min(86400).saturating_sub(10)),
+        });
+        Ok(value)
+    }
+    /// Generic calls never replay a write automatically. Prefer typed receipt-backed methods.
+    pub async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        key: Option<&str>,
+    ) -> Result<T> {
+        self.send(method, path, body, key, false).await
+    }
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        key: Option<&str>,
+        receipt: bool,
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        if key.is_some_and(|k| !(8..=120).contains(&k.len()) || k.chars().any(char::is_control)) {
+            return Err(Error::local(
+                "SDK_KEY_INVALID",
+                "Idempotency key must contain 8–120 characters",
+            ));
+        }
+        let mut refresh = false;
+        let mut retries = 0;
+        loop {
+            let token = self.token().await?;
+            let mut request = self
+                .inner
+                .http
+                .request(method.clone(), url.clone())
+                .bearer_auth(&token);
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            if let Some(key) = key {
+                request = request.header("idempotency-key", key);
+            }
+            let response = request.send().await.map_err(|_| {
+                Error::local(
+                    "SDK_TRANSPORT",
+                    "API transport failed; reconcile uncertain writes before retrying",
+                )
+            })?;
+            if method == Method::GET && response.status() == StatusCode::UNAUTHORIZED && !refresh {
+                let mut cached = self.inner.token.lock().await;
+                if cached.as_ref().is_some_and(|t| t.value == token) {
+                    *cached = None;
+                }
+                refresh = true;
+                continue;
+            }
+            let retry = (method == Method::GET || receipt && key.is_some())
+                && matches!(response.status().as_u16(), 429 | 502 | 503 | 504)
+                && retries < 2;
+            if retry {
+                let delay = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1 << retries);
+                if delay <= 60 {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    continue;
+                }
+            }
+            let status = response.status();
+            let request_id = response
+                .headers()
+                .get("x-request-id")
+                .or_else(|| response.headers().get("x-audeniq-request-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let value: Value = response.json().await.map_err(|_| Error {
+                status: Some(status.as_u16()),
+                request_id: request_id.clone(),
+                ..Error::local("SDK_RESPONSE_INVALID", "API response is not JSON")
+            })?;
+            if !status.is_success() {
+                let e = &value["error"];
+                return Err(Error {
+                    status: Some(status.as_u16()),
+                    code: e["code"].as_str().unwrap_or("HTTP_ERROR").into(),
+                    message: e["message"].as_str().unwrap_or("API request failed").into(),
+                    request_id,
+                    details: e.get("details").cloned().unwrap_or(Value::Null),
+                });
+            }
+            return serde_json::from_value(value).map_err(|_| Error {
+                status: Some(status.as_u16()),
+                request_id,
+                ..Error::local(
+                    "SDK_RESPONSE_INVALID",
+                    "Response does not match the API contract",
+                )
+            });
+        }
+    }
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.request(Method::GET, path, None, None).await
+    }
+    async fn put<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        self.request(Method::PUT, path, Some(&body), None).await
+    }
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+        key: Option<&str>,
+    ) -> Result<T> {
+        self.send(Method::POST, path, Some(&body), key, key.is_some())
+            .await
+    }
+    pub async fn operating_policy(&self) -> Result<Versioned<OperatingPolicy>> {
+        self.get("/operating-policy").await
+    }
+    pub async fn save_operating_policy(&self, value: &Versioned<OperatingPolicy>) -> Result<Value> {
+        self.put("/operating-policy", json!(value)).await
+    }
+    pub async fn operating_context(&self) -> Result<Value> {
+        self.get("/integration/operating-context").await
+    }
+    pub async fn review_workflow(&self) -> Result<Versioned<ReviewWorkflow>> {
+        self.get("/review-workflow").await
+    }
+    pub async fn save_review_workflow(&self, value: &Versioned<ReviewWorkflow>) -> Result<Value> {
+        self.put("/review-workflow", json!(value)).await
+    }
+    pub async fn request_review(
+        &self,
+        release: Uuid,
+        row_version: i64,
+        key: &str,
+    ) -> Result<IdResult> {
+        self.post(
+            &format!("/releases/{release}/partner-reviews"),
+            json!({"row_version":row_version}),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn review(&self, release: Uuid, review: Uuid) -> Result<PartnerReview> {
+        self.get(&format!("/releases/{release}/partner-reviews/{review}"))
+            .await
+    }
+    pub async fn decide_review(
+        &self,
+        release: Uuid,
+        review: Uuid,
+        approve: bool,
+        note: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/partner-reviews/{review}/decisions"),
+            json!({"decision":if approve{"APPROVE"}else{"REQUEST_CHANGES"},"note":note}),
+            None,
+        )
+        .await
+    }
+    pub async fn dsp_policy(&self) -> Result<Versioned<DspPolicy>> {
+        self.get("/distribution/dsp-policy").await
+    }
+    pub async fn save_dsp_policy(&self, value: &Versioned<DspPolicy>) -> Result<Value> {
+        self.put("/distribution/dsp-policy", json!(value)).await
+    }
+    pub async fn capabilities(&self, release: Option<Uuid>) -> Result<Value> {
+        self.get(&format!(
+            "/distribution/capabilities{}",
+            release
+                .map(|r| format!("?release_id={r}"))
+                .unwrap_or_default()
+        ))
+        .await
+    }
+    pub async fn quotas(&self) -> Result<Value> {
+        self.get("/quotas").await
+    }
+    pub async fn ugc_policy(&self) -> Result<Versioned<UgcPolicy>> {
+        self.get("/distribution/ugc-policy").await
+    }
+    pub async fn save_ugc_policy(&self, value: &Versioned<UgcPolicy>) -> Result<Value> {
+        self.put("/distribution/ugc-policy", json!(value)).await
+    }
+    pub async fn contact_events(&self, after: Option<&str>, limit: u16) -> Result<Page<Value>> {
+        self.page("/contact-events", after, limit).await
+    }
+    pub async fn dsp_change_impact(
+        &self,
+        release: Uuid,
+        version: Uuid,
+        against: Uuid,
+    ) -> Result<Value> {
+        self.get(&format!(
+            "/releases/{release}/versions/{version}/dsp-impact?against={against}"
+        ))
+        .await
+    }
+    pub async fn allocation_calculation(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/settlement/allocations/{id}")).await
+    }
+    pub async fn queue_reconciliation(&self, report: Uuid, key: &str) -> Result<IdResult> {
+        self.post(
+            "/settlement/reconciliation-runs",
+            json!({"report_id":report}),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn reconciliation_run(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/settlement/reconciliation-runs/{id}"))
+            .await
+    }
+    pub async fn artist_profile_requests(
+        &self,
+        artist: Uuid,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Page<Value>> {
+        self.page(&format!("/artists/{artist}/profile-requests"), after, limit)
+            .await
+    }
+    pub async fn request_artist_profile(&self, artist: Uuid, request: &Value) -> Result<IdResult> {
+        self.post(
+            &format!("/artists/{artist}/profile-requests"),
+            request.clone(),
+            None,
+        )
+        .await
+    }
+    pub async fn rights(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/rights")).await
+    }
+    pub async fn propose_rights(&self, release: Uuid, claim: &RightsClaim) -> Result<IdResult> {
+        self.post(
+            &format!("/releases/{release}/rights/claims"),
+            json!(claim),
+            None,
+        )
+        .await
+    }
+    pub async fn hold_rights(
+        &self,
+        release: Uuid,
+        external_id: &str,
+        reason: &str,
+        evidence: Uuid,
+    ) -> Result<IdResult> {
+        self.post(
+            &format!("/releases/{release}/rights/holds"),
+            json!({"external_id":external_id,"reason":reason,"evidence_asset_id":evidence}),
+            None,
+        )
+        .await
+    }
+    pub async fn royalty_hierarchy(
+        &self,
+        release: Uuid,
+        value: &RoyaltyHierarchy,
+    ) -> Result<IdResult> {
+        self.post(
+            &format!("/releases/{release}/royalty-hierarchies"),
+            json!(value),
+            None,
+        )
+        .await
+    }
+    pub async fn allocate_royalties(
+        &self,
+        source: Uuid,
+        fx_quote: Option<Uuid>,
+    ) -> Result<IdResult> {
+        self.post(
+            "/settlement/allocations",
+            json!({"source_transaction_id":source,"fx_quote_id":fx_quote}),
+            None,
+        )
+        .await
+    }
+    pub async fn validate_ern(&self, value: &ErnIntake) -> Result<Value> {
+        self.post("/ddex/validate", json!(value), None).await
+    }
+    pub async fn queue_ern(&self, value: &ErnIntake, key: &str) -> Result<IdResult> {
+        self.post("/ddex/intakes", json!(value), Some(key)).await
+    }
+    pub async fn import_status(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/ddex/intakes/{id}")).await
+    }
+    /// Fetch a bounded page, preserving opaque cursors as strings. Save the next
+    /// cursor only after processing its rows; monetary JSON values remain strings.
+    pub async fn page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Page<T>> {
+        if !(1..=100).contains(&limit) {
+            return Err(Error::local("SDK_PAGE_INVALID", "Page limit must be 1–100"));
+        }
+        let mut url = self.url(path)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                query.append_pair("after", after);
+            }
+        }
+        let relative = &url.as_str()[self.inner.base.as_str().len()..];
+        let page: Page<T> = self.get(relative).await?;
+        if after.is_some()
+            && (page.next_after.as_deref() == after || page.next_cursor.as_deref() == after)
+        {
+            return Err(Error::local(
+                "SDK_CURSOR_STALLED",
+                "Server repeated the current cursor",
+            ));
+        }
+        Ok(page)
+    }
+}
+/// Verify timestamp + exact raw bytes before parsing a webhook. The caller
+/// must additionally deduplicate event IDs in durable storage.
+pub fn verify_webhook(
+    secret: &str,
+    raw: &[u8],
+    timestamp: &str,
+    signature: &str,
+    now: u64,
+) -> bool {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    if secret.is_empty()
+        || timestamp.is_empty()
+        || timestamp.len() > 15
+        || !timestamp.bytes().all(|b| b.is_ascii_digit())
+        || signature.len() != 64
+        || !signature
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let Ok(time) = timestamp.parse::<u64>() else {
+        return false;
+    };
+    if now.abs_diff(time) > 300 {
+        return false;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, pair) in signature.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hex = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+        bytes[i] = hex(pair[0]) * 16 + hex(pair[1]);
+    }
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(raw);
+    mac.verify_slice(&bytes).is_ok()
+}
