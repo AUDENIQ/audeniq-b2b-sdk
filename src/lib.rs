@@ -57,6 +57,108 @@ impl Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 impl Client {
+    pub async fn business_profile(&self) -> Result<Value> {
+        self.get("/company/business-profile").await
+    }
+    pub async fn submit_business_verification(
+        &self,
+        input: &BusinessVerificationSubmission,
+    ) -> Result<Value> {
+        self.post("/company/business-verifications", json!(input), None)
+            .await
+    }
+    pub async fn business_verification(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/company/business-verifications/{id}"))
+            .await
+    }
+    pub async fn business_verification_history(
+        &self,
+        after_version: i64,
+        limit: u16,
+    ) -> Result<Value> {
+        if after_version < 0 || !(1..=100).contains(&limit) {
+            return Err(Error::local(
+                "SDK_PAGE_INVALID",
+                "Use a nonnegative version and limit 1-100",
+            ));
+        }
+        self.get(&format!(
+            "/company/business-verifications?after_version={after_version}&limit={limit}"
+        ))
+        .await
+    }
+    /// Private authenticated download, bounded to 20 MiB and checked against
+    /// the immutable submission's evidence SHA-256. Does not write a local file.
+    pub async fn download_business_evidence(
+        &self,
+        id: Uuid,
+        asset: Uuid,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>> {
+        use sha2::Digest;
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(Error::local(
+                "SDK_DIGEST_INVALID",
+                "Use the evidence SHA-256 from the submission",
+            ));
+        }
+        let mut request = self
+            .inner
+            .http
+            .get(self.url(&format!(
+                "/company/business-verifications/{id}/evidence/{asset}"
+            ))?)
+            .bearer_auth(self.token().await?);
+        if let Some(employee) = self.employee {
+            request = request.header("x-audeniq-employee-id", employee.to_string());
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| Error::local("SDK_EVIDENCE_TRANSPORT", "Evidence download unavailable"))?;
+        if !response.status().is_success() {
+            return Err(Error {
+                status: Some(response.status().as_u16()),
+                ..Error::local("SDK_EVIDENCE_REJECTED", "Evidence access refused")
+            });
+        }
+        let max = 20 * 1024 * 1024;
+        if response.content_length().is_some_and(|n| n > max as u64) {
+            return Err(Error::local(
+                "SDK_EVIDENCE_TOO_LARGE",
+                "Document exceeds 20 MiB",
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::local("SDK_EVIDENCE_TRANSPORT", "Evidence download incomplete"))?
+        {
+            if bytes.len() + chunk.len() > max {
+                return Err(Error::local(
+                    "SDK_EVIDENCE_TOO_LARGE",
+                    "Document exceeds 20 MiB",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let digest = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if digest != expected_sha256 {
+            return Err(Error::local(
+                "SDK_EVIDENCE_DIGEST_MISMATCH",
+                "Document bytes differ from the submission",
+            ));
+        }
+        Ok(bytes)
+    }
     /// Immutable preview; no native effect until explicit execute_business_action.
     pub async fn preview_business_action(
         &self,

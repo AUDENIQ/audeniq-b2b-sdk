@@ -61,3 +61,7 @@ review. It never enables live DSP delivery by itself.
 ## Headless workflows (0.6)
 
 Use `preview_business_action` then explicit `execute_business_action`; reconcile RUNNING/UNCERTAIN through `business_action` before creating another intent. `release_compliance`, `record_partner_rights_check`, guardian consent and signing session methods preserve native verification and review. Signer tokens travel only in JSON bodies. The production identity-provider adapter is not yet implemented. Customer attestations never create native rights grants or bypass review.
+
+## Business verification (0.7)
+
+Use `BusinessVerificationSubmission` with `expected_version` and an external ID. `submit_business_verification`, `business_profile`, `business_verification` and `business_verification_history` keep customer submissions separate from staff approval. `download_business_evidence` accepts the immutable evidence digest, verifies downloaded bytes and enforces a 20 MiB bound. Before service activation, the organization OWNER uses the native organization onboarding APIs documented in `docs/B2B_BUSINESS_VERIFICATION.md`.

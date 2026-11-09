@@ -353,3 +353,27 @@ pub struct GuardianConsentRequest {
     pub relation: String,
     pub channel: String,
 }
+
+/// Legal identity details should not be included in routine Debug logs.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BusinessProfile {
+    pub country: String,
+    pub entity_type: String,
+    pub legal_name: String,
+    pub registration_number: String,
+    pub corporation_number: Option<String>,
+    pub representative_name: String,
+    pub registered_address: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BusinessEvidence {
+    pub role: String,
+    pub asset_id: Uuid,
+}
+#[derive(Clone, Serialize)]
+pub struct BusinessVerificationSubmission {
+    pub external_id: String,
+    pub expected_version: i64,
+    pub profile: BusinessProfile,
+    pub evidence: Vec<BusinessEvidence>,
+}

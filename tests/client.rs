@@ -412,3 +412,81 @@ async fn headless_confirmation_and_signer_credentials_use_json_bodies() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn business_submission_and_evidence_download_preserve_the_api_contract() {
+    use audeniq_b2b_sdk::{BusinessEvidence, BusinessProfile, BusinessVerificationSubmission};
+    use sha2::Digest;
+    let submission = uuid::Uuid::from_u128(1);
+    let asset = uuid::Uuid::from_u128(2);
+    async fn submit(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(body["expected_version"], 0);
+        assert_eq!(body["profile"]["country"], "KR");
+        assert!(body.get("status").is_none());
+        Json(json!({"status":"SUBMITTED","business_verified":false}))
+    }
+    async fn proof(h: HeaderMap) -> &'static str {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        "%PDF-1.4 evidence"
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/company/business-verifications", post(submit))
+        .route(
+            "/v1/apps/b2b/company/business-verifications/{id}/evidence/{asset}",
+            get(proof),
+        )
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let input = BusinessVerificationSubmission {
+        external_id: "company-1".into(),
+        expected_version: 0,
+        profile: BusinessProfile {
+            country: "KR".into(),
+            entity_type: "CORPORATION".into(),
+            legal_name: "Company".into(),
+            registration_number: "1234567891".into(),
+            corporation_number: Some("1101110000002".into()),
+            representative_name: "Representative".into(),
+            registered_address: "Registered address".into(),
+        },
+        evidence: vec![BusinessEvidence {
+            role: "BUSINESS_REGISTRATION".into(),
+            asset_id: asset,
+        }],
+    };
+    assert_eq!(
+        client.submit_business_verification(&input).await.unwrap()["status"],
+        "SUBMITTED"
+    );
+    let sha = sha2::Sha256::digest(b"%PDF-1.4 evidence")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        client
+            .download_business_evidence(submission, asset, &sha)
+            .await
+            .unwrap(),
+        b"%PDF-1.4 evidence"
+    );
+    assert_eq!(
+        client
+            .download_business_evidence(submission, asset, &"0".repeat(64))
+            .await
+            .unwrap_err()
+            .code,
+        "SDK_EVIDENCE_DIGEST_MISMATCH"
+    );
+    task.abort();
+}
