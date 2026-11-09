@@ -410,6 +410,43 @@ impl Client {
         )
         .await
     }
+    pub async fn preview_ddex_application(
+        &self,
+        id: Uuid,
+        input: &DdexApplication,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/ddex/messages/{id}/application/preview"),
+            json!(input),
+            None,
+        )
+        .await
+    }
+    pub async fn apply_ddex_application(
+        &self,
+        id: Uuid,
+        input: &DdexApplication,
+        key: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/ddex/messages/{id}/application"),
+            json!(input),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn ddex_application(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/ddex/messages/{id}/application")).await
+    }
+    pub async fn rdr_sales(
+        &self,
+        release: Uuid,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Page<Value>> {
+        self.page(&format!("/releases/{release}/rdr-sales"), after, limit)
+            .await
+    }
     pub async fn ddex_profiles(&self) -> Result<Value> {
         self.get("/ddex/profiles").await
     }
