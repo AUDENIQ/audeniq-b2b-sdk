@@ -48,3 +48,12 @@ For Pull, call `receive_media` with `MediaIntake { direction: "PULL".into(), sou
 Version 0.3 adds `ddex_profiles`, `validate_ddex_message`, `receive_ddex_message`, `ddex_message`, and `ddex_messages` for full offline XSD validation and immutable exchange receipts. `DdexMessage` carries an external reference, exact original XML and optional native release ID. RECEIVED / NOT_APPLIED confirms validated retention only; it does not apply MEAD changes, create rights, send DSP messages or post RDR revenue. RDR-N evidence additionally requires `settlement:read`. Read `/ddex/guide` before using these APIs.
 
 Version 0.4 adds `preview_ddex_application`, `apply_ddex_application`, `ddex_application`, and `rdr_sales`. Send current native release row versions in `DdexApplication`, review the preview, then return its exact confirmation hash with an idempotency key. MEAD changes remain drafts requiring native review. RDR requires the additional opt-in `settlement:import` scope and `settlement:read`; source review, bank receipts and actual ledger posting are separate. Sales reports preserve combined territory sets without multiplying units by country. `MediaIntake::pull_https` accepts a customer-generated final signed HTTPS URL from S3/R2 or another object store; Push uses AUDENIQ's own configured store (R2 deployment example provided). Contracts are negotiated per customer; importing a report does not create a charge or change contract fees.
+
+Version 0.5 adds catalog-transfer preview/queue/verification, per-integration
+certification submission, artist profile and platform-page settings, public artist
+and release page lifecycle, permanent URI changes, pre-release metadata and pitch
+eligibility/revision. Use `PageUri.expected_slug`, profile/release `row_version`
+and the pitch `updated_at` precondition to prevent overwriting concurrent edits.
+Page deletion unpublishes while retaining URI ownership; explicit save restores.
+Certification accepts native evidence and still requires independent AUDENIQ
+review. It never enables live DSP delivery by itself.

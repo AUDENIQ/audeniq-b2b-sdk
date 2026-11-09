@@ -275,3 +275,56 @@ impl MediaIntake {
         }
     }
 }
+
+/// Stable public handles remain reserved to their original resource after rename/deletion.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageUri {
+    pub expected_slug: String,
+    pub handle: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseLinkSettings {
+    pub enabled: bool,
+    pub links: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_lyrics: Option<bool>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtistPageSettings {
+    pub enabled: bool,
+    pub bio: String,
+    pub links: Vec<ArtistPageLink>,
+    pub contact: String,
+    /// Empty preserves the current handle or issues a random one on first save.
+    pub handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cheers: Option<bool>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtistPageLink {
+    pub label: String,
+    pub url: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct PreReleaseSettings {
+    pub row_version: i64,
+    /// ISO date, 1–90 days before release; None clears the preorder date.
+    pub preorder_start: Option<String>,
+    /// Replaces all preview start settings. UUIDs must belong to this release.
+    pub preview_starts: std::collections::BTreeMap<Uuid, u32>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct IntegrationCertification {
+    /// Stable customer integration/version ID, scoped to the organization.
+    pub external_id: String,
+    pub protocols: Vec<String>,
+    pub directions: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct CertificationEvidence {
+    pub release_id: Option<Uuid>,
+    pub ddex_intake_id: Option<Uuid>,
+    pub push_intake_id: Option<Uuid>,
+    pub pull_intake_id: Option<Uuid>,
+    pub webhook_delivery_id: Uuid,
+}

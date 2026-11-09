@@ -288,3 +288,85 @@ async fn file_push_streams_to_storage_without_forwarding_api_credentials() {
     assert_eq!(counts.tokens.load(Ordering::SeqCst), 1);
     assert_eq!(counts.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn lifecycle_sdk_preserves_uri_and_metadata_preconditions() {
+    use audeniq_b2b_sdk::{IntegrationCertification, PageUri, PreReleaseSettings};
+    use axum::http::{Method, Uri};
+    async fn lifecycle(
+        method: Method,
+        uri: Uri,
+        h: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        let value: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        match (method.as_str(), uri.path()) {
+            ("PUT", p) if p.ends_with("/smart-link/uri") => {
+                assert_eq!(
+                    value,
+                    json!({"expected_slug":"stable-old","handle":"stable-new"})
+                );
+            }
+            ("PUT", p) if p.ends_with("/pre-release") => {
+                assert_eq!(value["row_version"], 7);
+                assert_eq!(value["preorder_start"], "2027-03-01");
+            }
+            ("DELETE", p) if p.ends_with("/pre-release") => {
+                assert_eq!(value, json!({"row_version":8}));
+            }
+            ("POST", p) if p.ends_with("/integration/certifications") => {
+                assert_eq!(value["protocols"], json!(["API", "DDEX"]));
+                assert_eq!(value["directions"], json!(["PUSH", "PULL"]));
+            }
+            _ => panic!("Unexpected SDK request: {method} {uri}"),
+        }
+        Json(json!({"id":"00000000-0000-4000-8000-000000000001","saved":true}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/{*rest}", axum::routing::any(lifecycle))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = Client::new(&base, "client", "secret").unwrap();
+    let release = uuid::Uuid::new_v4();
+    client
+        .set_release_link_uri(
+            release,
+            &PageUri {
+                expected_slug: "stable-old".into(),
+                handle: "stable-new".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .save_pre_release_settings(
+            release,
+            &PreReleaseSettings {
+                row_version: 7,
+                preorder_start: Some("2027-03-01".into()),
+                preview_starts: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    client.clear_pre_release_settings(release, 8).await.unwrap();
+    client
+        .create_certification(&IntegrationCertification {
+            external_id: "partner-v1".into(),
+            protocols: vec!["API".into(), "DDEX".into()],
+            directions: vec!["PUSH".into(), "PULL".into()],
+        })
+        .await
+        .unwrap();
+    task.abort();
+}

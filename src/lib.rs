@@ -738,6 +738,206 @@ impl Client {
     pub async fn import_status(&self, id: Uuid) -> Result<Value> {
         self.get(&format!("/ddex/intakes/{id}")).await
     }
+
+    pub async fn marketing_capabilities(&self) -> Result<Value> {
+        self.get("/marketing/capabilities").await
+    }
+    pub async fn artist_page(&self, artist: Uuid) -> Result<Value> {
+        self.get(&format!("/artists/{artist}/page")).await
+    }
+    pub async fn save_artist_page(
+        &self,
+        artist: Uuid,
+        settings: &ArtistPageSettings,
+    ) -> Result<Value> {
+        self.put(&format!("/artists/{artist}/page"), json!(settings))
+            .await
+    }
+    pub async fn delete_artist_page(&self, artist: Uuid) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/artists/{artist}/page"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn set_artist_page_uri(&self, artist: Uuid, uri: &PageUri) -> Result<Value> {
+        self.put(&format!("/artists/{artist}/page/uri"), json!(uri))
+            .await
+    }
+    pub async fn artist_profile(&self, artist: Uuid) -> Result<Value> {
+        self.get(&format!("/artists/{artist}/profile")).await
+    }
+    pub async fn save_artist_profile(
+        &self,
+        artist: Uuid,
+        row_version: i64,
+        name: Option<&str>,
+        profile: Value,
+    ) -> Result<Value> {
+        let mut body = json!({"row_version":row_version,"profile":profile});
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        self.put(&format!("/artists/{artist}/profile"), body).await
+    }
+    pub async fn artist_platform_pages(&self, artist: Uuid) -> Result<Value> {
+        self.get(&format!("/artists/{artist}/pages")).await
+    }
+    pub async fn save_artist_platform_pages(
+        &self,
+        artist: Uuid,
+        links: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Value> {
+        self.put(&format!("/artists/{artist}/pages"), json!({"links":links}))
+            .await
+    }
+    pub async fn unlink_artist_platform_page(&self, artist: Uuid, platform: &str) -> Result<Value> {
+        if ![
+            "spotify", "apple", "melon", "genie", "flo", "bugs", "vibe", "youtube",
+        ]
+        .contains(&platform)
+        {
+            return Err(Error::local(
+                "SDK_PLATFORM_INVALID",
+                "Unknown artist platform",
+            ));
+        }
+        self.request(
+            Method::DELETE,
+            &format!("/artists/{artist}/pages/{platform}"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn release_link(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/release-link")).await
+    }
+    pub async fn save_release_link(
+        &self,
+        release: Uuid,
+        settings: &ReleaseLinkSettings,
+    ) -> Result<Value> {
+        self.put(
+            &format!("/releases/{release}/release-link"),
+            json!(settings),
+        )
+        .await
+    }
+    pub async fn delete_release_link(&self, release: Uuid) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/releases/{release}/release-link"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn set_release_link_uri(&self, release: Uuid, uri: &PageUri) -> Result<Value> {
+        self.put(&format!("/releases/{release}/smart-link/uri"), json!(uri))
+            .await
+    }
+    pub async fn pre_release_settings(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/pre-release")).await
+    }
+    pub async fn save_pre_release_settings(
+        &self,
+        release: Uuid,
+        settings: &PreReleaseSettings,
+    ) -> Result<Value> {
+        self.put(&format!("/releases/{release}/pre-release"), json!(settings))
+            .await
+    }
+    pub async fn clear_pre_release_settings(
+        &self,
+        release: Uuid,
+        row_version: i64,
+    ) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/releases/{release}/pre-release"),
+            Some(&json!({"row_version":row_version})),
+            None,
+        )
+        .await
+    }
+    /// Only before AUDENIQ starts review. Use the exact updated_at from GET pitch.
+    pub async fn revise_playlist_pitch(
+        &self,
+        release: Uuid,
+        expected_updated_at: &str,
+        pitch: &Value,
+    ) -> Result<Value> {
+        self.put(
+            &format!("/releases/{release}/pitch/content"),
+            json!({"expected_updated_at":expected_updated_at,"pitch":pitch}),
+        )
+        .await
+    }
+    pub async fn pitch_eligibility(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/pitch/eligibility"))
+            .await
+    }
+    pub async fn certification_requirements(&self) -> Result<Value> {
+        self.get("/integration/certification-requirements").await
+    }
+    pub async fn create_certification(
+        &self,
+        settings: &IntegrationCertification,
+    ) -> Result<IdResult> {
+        self.post("/integration/certifications", json!(settings), None)
+            .await
+    }
+    pub async fn certification(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/integration/certifications/{id}")).await
+    }
+    pub async fn submit_certification(
+        &self,
+        id: Uuid,
+        row_version: i64,
+        evidence: &CertificationEvidence,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/integration/certifications/{id}/submit"),
+            json!({"row_version":row_version,"evidence":evidence}),
+            None,
+        )
+        .await
+    }
+    pub async fn preview_catalog_migration(
+        &self,
+        source_distributor: &str,
+        items: &[Value],
+    ) -> Result<Value> {
+        self.post(
+            "/catalog-migrations/preview",
+            json!({"source_distributor":source_distributor,"items":items}),
+            None,
+        )
+        .await
+    }
+    pub async fn queue_catalog_migration(
+        &self,
+        external_id: &str,
+        source_distributor: &str,
+        items: &[Value],
+        key: &str,
+    ) -> Result<IdResult> {
+        self.post("/catalog-migrations",json!({"external_id":external_id,"source_distributor":source_distributor,"items":items}),Some(key)).await
+    }
+    pub async fn verify_catalog_migration(
+        &self,
+        id: Uuid,
+        offset: u16,
+        limit: u16,
+    ) -> Result<Value> {
+        self.get(&format!(
+            "/catalog-migrations/{id}/verification?offset={offset}&limit={limit}"
+        ))
+        .await
+    }
     /// Fetch a bounded page, preserving opaque cursors as strings. Save the next
     /// cursor only after processing its rows; monetary JSON values remain strings.
     pub async fn page<T: DeserializeOwned>(
