@@ -370,3 +370,45 @@ async fn lifecycle_sdk_preserves_uri_and_metadata_preconditions() {
         .unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn headless_confirmation_and_signer_credentials_use_json_bodies() {
+    async fn session(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(body, json!({"token":"private-session-token"}));
+        Json(json!({"status":"PENDING"}))
+    }
+    async fn execute(Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(
+            body,
+            json!({"confirmation_token":"immutable-intent-token","confirmed":true})
+        );
+        Json(json!({"status":"SUCCEEDED"}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/signing-sessions/view", post(session))
+        .route("/v1/apps/b2b/actions", post(execute))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = Client::new(&base, "client", "secret").unwrap();
+    assert_eq!(
+        client
+            .signing_session("private-session-token")
+            .await
+            .unwrap()["status"],
+        "PENDING"
+    );
+    assert_eq!(
+        client
+            .execute_business_action("immutable-intent-token")
+            .await
+            .unwrap()["status"],
+        "SUCCEEDED"
+    );
+    task.abort();
+}

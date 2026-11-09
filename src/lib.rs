@@ -57,6 +57,167 @@ impl Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 impl Client {
+    /// Immutable preview; no native effect until explicit execute_business_action.
+    pub async fn preview_business_action(
+        &self,
+        action: &str,
+        parameters: Value,
+    ) -> Result<BusinessActionPreview> {
+        self.post(
+            "/actions/preview",
+            json!({"action":action,"parameters":parameters}),
+            None,
+        )
+        .await
+    }
+    /// Never auto-retries. On an uncertain transport outcome read the preview ID first.
+    pub async fn execute_business_action(&self, confirmation_token: &str) -> Result<Value> {
+        self.post(
+            "/actions",
+            json!({"confirmation_token":confirmation_token,"confirmed":true}),
+            None,
+        )
+        .await
+    }
+    pub async fn business_action(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/actions/{id}")).await
+    }
+    pub async fn cancel_business_action(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/actions/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn release_compliance(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/compliance")).await
+    }
+    pub async fn record_partner_rights_check(
+        &self,
+        release: Uuid,
+        input: &PartnerRightsCheck,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/partner-rights-checks"),
+            json!(input),
+            None,
+        )
+        .await
+    }
+    pub async fn revoke_partner_rights_check(
+        &self,
+        release: Uuid,
+        check: Uuid,
+        reason: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/partner-rights-checks/{check}/revoke"),
+            json!({"reason":reason}),
+            None,
+        )
+        .await
+    }
+    pub async fn guardian_consent(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/guardian-consent"))
+            .await
+    }
+    pub async fn request_guardian_consent(
+        &self,
+        release: Uuid,
+        input: &GuardianConsentRequest,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/guardian-consent"),
+            json!(input),
+            None,
+        )
+        .await
+    }
+    /// Token travels in the request body, never a request URL.
+    pub async fn signing_session(&self, token: &str) -> Result<Value> {
+        self.post("/signing-sessions/view", json!({"token":token}), None)
+            .await
+    }
+    pub async fn verify_signer_identity(&self, token: &str, transaction_id: &str) -> Result<Value> {
+        self.post(
+            "/signing-sessions/identity",
+            json!({"token":token,"input":{"transaction_id":transaction_id}}),
+            None,
+        )
+        .await
+    }
+    pub async fn sign_verified_session(&self, token: &str, input: &Value) -> Result<Value> {
+        self.post(
+            "/signing-sessions/sign",
+            json!({"token":token,"input":input}),
+            None,
+        )
+        .await
+    }
+    pub async fn decline_signing_session(&self, token: &str, reason: &str) -> Result<Value> {
+        self.post(
+            "/signing-sessions/decline",
+            json!({"token":token,"input":{"reason":reason}}),
+            None,
+        )
+        .await
+    }
+    pub async fn create_signing_request(&self, input: &Value) -> Result<Value> {
+        self.post("/signing-requests", input.clone(), None).await
+    }
+    pub async fn reissue_signing_request(&self, id: Uuid, channel: &str) -> Result<Value> {
+        self.post(
+            &format!("/signing-requests/{id}/reissue"),
+            json!({"channel":channel}),
+            None,
+        )
+        .await
+    }
+    pub async fn cancel_signing_request(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/signing-requests/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn document(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/documents/{id}")).await
+    }
+    pub async fn create_document(&self, input: &Value) -> Result<Value> {
+        self.post("/documents", input.clone(), None).await
+    }
+    pub async fn check_document(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/documents/{id}/check"), json!({}), None)
+            .await
+    }
+    pub async fn sign_document(&self, id: Uuid, input: &Value) -> Result<Value> {
+        self.post(&format!("/documents/{id}/sign"), input.clone(), None)
+            .await
+    }
+    pub async fn attach_document_proof(&self, id: Uuid, input: &Value) -> Result<Value> {
+        self.post(&format!("/documents/{id}/proof"), input.clone(), None)
+            .await
+    }
+    pub async fn withdraw_document_proof(&self, id: Uuid) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/documents/{id}/proof"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn release_application(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/application")).await
+    }
+    pub async fn save_release_application(&self, release: Uuid, input: &Value) -> Result<Value> {
+        self.put(&format!("/releases/{release}/application"), input.clone())
+            .await
+    }
+    pub async fn asset(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/assets/{id}")).await
+    }
+    pub async fn cancel_upload(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/uploads/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn release_automation(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/automation")).await
+    }
     /// HTTPS is required except for loopback HTTP used by local integration tests.
     pub fn new(
         base_url: &str,

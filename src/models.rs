@@ -328,3 +328,28 @@ pub struct CertificationEvidence {
     pub pull_intake_id: Option<Uuid>,
     pub webhook_delivery_id: Uuid,
 }
+
+/// Confirmation credentials deliberately do not implement Debug.
+#[derive(Clone, Deserialize)]
+pub struct BusinessActionPreview {
+    pub id: Uuid,
+    pub confirmation_token: String,
+    #[serde(flatten)]
+    pub detail: Value,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct PartnerRightsCheck {
+    pub external_id: String,
+    pub row_version: i64,
+    pub outcome: String,
+    pub checked_at: String,
+    pub checklist: std::collections::BTreeMap<String, bool>,
+    pub evidence_asset_ids: Vec<Uuid>,
+    pub note: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct GuardianConsentRequest {
+    pub guardian_name: String,
+    pub relation: String,
+    pub channel: String,
+}

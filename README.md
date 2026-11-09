@@ -57,3 +57,7 @@ and the pitch `updated_at` precondition to prevent overwriting concurrent edits.
 Page deletion unpublishes while retaining URI ownership; explicit save restores.
 Certification accepts native evidence and still requires independent AUDENIQ
 review. It never enables live DSP delivery by itself.
+
+## Headless workflows (0.6)
+
+Use `preview_business_action` then explicit `execute_business_action`; reconcile RUNNING/UNCERTAIN through `business_action` before creating another intent. `release_compliance`, `record_partner_rights_check`, guardian consent and signing session methods preserve native verification and review. Signer tokens travel only in JSON bodies. The production identity-provider adapter is not yet implemented. Customer attestations never create native rights grants or bypass review.
