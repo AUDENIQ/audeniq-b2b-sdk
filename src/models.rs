@@ -377,3 +377,40 @@ pub struct BusinessVerificationSubmission {
     pub profile: BusinessProfile,
     pub evidence: Vec<BusinessEvidence>,
 }
+
+#[derive(Clone, Serialize)]
+pub struct SupportAttachmentInput {
+    pub asset_id: Uuid,
+    pub file_name: String,
+}
+#[derive(Clone, Serialize)]
+pub struct SupportMessageInput {
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SupportAttachmentInput>,
+}
+#[derive(Clone, Serialize)]
+pub struct SupportTicketInput {
+    pub category: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SupportAttachmentInput>,
+}
+#[derive(Clone, Default)]
+pub struct ChangeFilters {
+    pub resource_types: Vec<String>,
+    pub operations: Vec<String>,
+    pub release_id: Option<Uuid>,
+    pub artist_id: Option<Uuid>,
+}
+#[derive(Debug, Clone)]
+pub struct ChangeEvent {
+    pub event: String,
+    pub id: Option<String>,
+    pub data: Value,
+}

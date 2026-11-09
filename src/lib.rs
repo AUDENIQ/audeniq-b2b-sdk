@@ -21,6 +21,7 @@ pub struct Client {
 }
 struct Inner {
     http: Http,
+    stream_http: Http,
     base: Url,
     client_id: String,
     client_secret: String,
@@ -57,6 +58,175 @@ impl Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 impl Client {
+    pub async fn create_support_ticket(
+        &self,
+        input: &SupportTicketInput,
+        key: &str,
+    ) -> Result<Value> {
+        self.post("/support/tickets", json!(input), Some(key)).await
+    }
+    pub async fn reply_support_ticket(
+        &self,
+        id: Uuid,
+        input: &SupportMessageInput,
+        key: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/support/tickets/{id}/messages"),
+            json!(input),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn reopen_support_ticket(
+        &self,
+        id: Uuid,
+        input: &SupportMessageInput,
+        key: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/support/tickets/{id}/reopen"),
+            json!(input),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn support_messages(
+        &self,
+        id: Uuid,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Value> {
+        let mut url = self.url(&format!("/support/tickets/{id}/messages"))?;
+        if !(1..=100).contains(&limit) {
+            return Err(Error::local("SDK_PAGE_INVALID", "Use limit 1-100"));
+        }
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                q.append_pair("after", after);
+            }
+        }
+        self.get(&url.as_str()[self.inner.base.as_str().len()..])
+            .await
+    }
+    pub async fn download_support_attachment(
+        &self,
+        ticket: Uuid,
+        message: Uuid,
+        asset: Uuid,
+        sha256: &str,
+    ) -> Result<Vec<u8>> {
+        self.download_document(
+            &format!("/support/tickets/{ticket}/messages/{message}/attachments/{asset}"),
+            sha256,
+        )
+        .await
+    }
+    fn changes_url(
+        &self,
+        path: &str,
+        filters: &ChangeFilters,
+        after: Option<&str>,
+        until: Option<&str>,
+        limit: u16,
+    ) -> Result<Url> {
+        if !(1..=500).contains(&limit) {
+            return Err(Error::local("SDK_PAGE_INVALID", "Use limit 1-500"));
+        }
+        for cursor in [after, until].into_iter().flatten() {
+            if cursor.is_empty()
+                || cursor.len() > 19
+                || !cursor.bytes().all(|b| b.is_ascii_digit())
+                || cursor.parse::<i64>().is_err()
+            {
+                return Err(Error::local(
+                    "SDK_CURSOR_INVALID",
+                    "Use a nonnegative decimal-string cursor",
+                ));
+            }
+        }
+        let mut url = self.url(path)?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                q.append_pair("after", after);
+            }
+            if let Some(until) = until {
+                q.append_pair("until", until);
+            }
+            if !filters.resource_types.is_empty() {
+                q.append_pair("resource_types", &filters.resource_types.join(","));
+            }
+            if !filters.operations.is_empty() {
+                q.append_pair("operations", &filters.operations.join(","));
+            }
+            if let Some(id) = filters.release_id {
+                q.append_pair("release_id", &id.to_string());
+            }
+            if let Some(id) = filters.artist_id {
+                q.append_pair("artist_id", &id.to_string());
+            }
+        }
+        Ok(url)
+    }
+    pub async fn changes(
+        &self,
+        filters: &ChangeFilters,
+        after: Option<&str>,
+        until: Option<&str>,
+        limit: u16,
+    ) -> Result<Value> {
+        let url = self.changes_url("/sync/changes", filters, after, until, limit)?;
+        self.get(&url.as_str()[self.inner.base.as_str().len()..])
+            .await
+    }
+    /// Reconnection is explicit: persist processed event IDs, retain the same
+    /// filters and pass the checkpoint back as after. Tokens never enter URLs.
+    pub async fn change_stream(
+        &self,
+        filters: &ChangeFilters,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<ChangeStream> {
+        let url = self.changes_url("/sync/stream", filters, after, None, limit)?;
+        let mut request = self
+            .inner
+            .stream_http
+            .get(url)
+            .bearer_auth(self.token().await?)
+            .header("accept", "text/event-stream");
+        if let Some(employee) = self.employee {
+            request = request.header("x-audeniq-employee-id", employee.to_string());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| Error::local("SDK_STREAM_TRANSPORT", "Stream connection unavailable"))?;
+        if !response.status().is_success() {
+            return Err(Error {
+                status: Some(response.status().as_u16()),
+                ..Error::local("SDK_STREAM_REJECTED", "Stream access refused")
+            });
+        }
+        if !response
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|m| m.starts_with("text/event-stream"))
+        {
+            return Err(Error::local(
+                "SDK_STREAM_INVALID",
+                "Expected an event stream",
+            ));
+        }
+        Ok(ChangeStream {
+            response,
+            buffer: Vec::new(),
+        })
+    }
     pub async fn business_profile(&self) -> Result<Value> {
         self.get("/company/business-profile").await
     }
@@ -95,6 +265,13 @@ impl Client {
         asset: Uuid,
         expected_sha256: &str,
     ) -> Result<Vec<u8>> {
+        self.download_document(
+            &format!("/company/business-verifications/{id}/evidence/{asset}"),
+            expected_sha256,
+        )
+        .await
+    }
+    async fn download_document(&self, path: &str, expected_sha256: &str) -> Result<Vec<u8>> {
         use sha2::Digest;
         if expected_sha256.len() != 64
             || !expected_sha256
@@ -109,9 +286,7 @@ impl Client {
         let mut request = self
             .inner
             .http
-            .get(self.url(&format!(
-                "/company/business-verifications/{id}/evidence/{asset}"
-            ))?)
+            .get(self.url(path)?)
             .bearer_auth(self.token().await?);
         if let Some(employee) = self.employee {
             request = request.header("x-audeniq-employee-id", employee.to_string());
@@ -348,10 +523,17 @@ impl Client {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP client unavailable"))?;
+        let stream_http = Http::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP stream client unavailable"))?;
         Ok(Self {
             employee: None,
             inner: Arc::new(Inner {
                 http,
+                stream_http,
                 base,
                 client_id: client_id.into(),
                 client_secret: client_secret.into(),
@@ -1273,4 +1455,84 @@ pub fn verify_webhook(
     mac.update(b".");
     mac.update(raw);
     mac.verify_slice(&bytes).is_ok()
+}
+
+/// An authenticated stream intentionally has no Debug implementation.
+pub struct ChangeStream {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+impl ChangeStream {
+    pub async fn next_event(&mut self) -> Result<Option<ChangeEvent>> {
+        loop {
+            let lf = self
+                .buffer
+                .windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|i| (i, 2));
+            let crlf = self
+                .buffer
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| (i, 4));
+            if let Some((end, width)) = lf.into_iter().chain(crlf).min_by_key(|p| p.0) {
+                let raw = self.buffer.drain(..end + width).collect::<Vec<_>>();
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| Error::local("SDK_STREAM_INVALID", "Invalid UTF-8 event"))?;
+                let mut event = "message".to_owned();
+                let mut id = None;
+                let mut data = Vec::new();
+                for line in text.lines() {
+                    if let Some(v) = line.strip_prefix("event:") {
+                        event = v.trim_start().to_owned();
+                    } else if let Some(v) = line.strip_prefix("id:") {
+                        id = Some(v.trim_start().to_owned());
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        data.push(v.strip_prefix(' ').unwrap_or(v));
+                    }
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                let data: Value = serde_json::from_str(&data.join("\n"))
+                    .map_err(|_| Error::local("SDK_STREAM_INVALID", "Invalid event JSON"))?;
+                if matches!(event.as_str(), "changes" | "checkpoint")
+                    && (id.as_deref().is_none_or(|id| {
+                        id.is_empty()
+                            || id.len() > 19
+                            || !id.bytes().all(|b| b.is_ascii_digit())
+                            || id.parse::<i64>().is_err()
+                    }) || id.as_deref() != data["next_after"].as_str())
+                {
+                    return Err(Error::local(
+                        "SDK_STREAM_CURSOR_MISMATCH",
+                        "Event ID differs from the page cursor",
+                    ));
+                }
+                return Ok(Some(ChangeEvent { event, id, data }));
+            }
+            match self.response.chunk().await.map_err(|_| {
+                Error::local(
+                    "SDK_STREAM_TRANSPORT",
+                    "Stream ended; resume from the last processed cursor",
+                )
+            })? {
+                Some(chunk) => {
+                    if self.buffer.len() + chunk.len() > 1024 * 1024 {
+                        return Err(Error::local("SDK_STREAM_TOO_LARGE", "Event exceeds 1 MiB"));
+                    }
+                    self.buffer.extend_from_slice(&chunk);
+                }
+                None => {
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(Error::local(
+                        "SDK_STREAM_INCOMPLETE",
+                        "Incomplete event; resume from the last processed cursor",
+                    ));
+                }
+            }
+        }
+    }
 }

@@ -65,3 +65,7 @@ Use `preview_business_action` then explicit `execute_business_action`; reconcile
 ## Business verification (0.7)
 
 Use `BusinessVerificationSubmission` with `expected_version` and an external ID. `submit_business_verification`, `business_profile`, `business_verification` and `business_verification_history` keep customer submissions separate from staff approval. `download_business_evidence` accepts the immutable evidence digest, verifies downloaded bytes and enforces a 20 MiB bound. Before service activation, the organization OWNER uses the native organization onboarding APIs documented in `docs/B2B_BUSINESS_VERIFICATION.md`.
+
+## Support attachments and change streams (0.8)
+
+Use typed support ticket/message inputs with admitted DOCUMENT asset IDs and receipt-backed keys. `download_support_attachment` verifies the immutable SHA-256 before returning bytes. `ChangeFilters` works with both `changes` pages and `change_stream`. Persist an event ID only after processing its page, including empty checkpoint pages; reconnect explicitly with the same filters. Own ACL invalidations bypass filters. The stream parser bounds frames and validates cursor IDs. Tokens remain in Authorization headers.

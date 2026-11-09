@@ -490,3 +490,147 @@ async fn business_submission_and_evidence_download_preserve_the_api_contract() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn support_attachments_and_filtered_changes_use_authenticated_contracts() {
+    use audeniq_b2b_sdk::{ChangeFilters, SupportAttachmentInput, SupportTicketInput};
+    async fn create(h: HeaderMap, Json(v): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(h["idempotency-key"], "support-file-request-1");
+        assert_eq!(v["attachments"][0]["file_name"], "screenshot.pdf");
+        Json(json!({"id":"receipt","message_id":"message"}))
+    }
+    async fn changes(
+        h: HeaderMap,
+        axum::extract::Query(q): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+    ) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(q["resource_types"], "release,inquiry");
+        assert_eq!(q["operations"], "update");
+        assert_eq!(q["after"], "9");
+        Json(json!({"items":[],"next_after":"10","has_more":false}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/support/tickets", post(create))
+        .route("/v1/apps/b2b/sync/changes", get(changes))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let input = SupportTicketInput {
+        category: "OTHER".into(),
+        subject: "Support".into(),
+        body: "Please inspect the evidence.".into(),
+        release_id: None,
+        external_id: None,
+        attachments: vec![SupportAttachmentInput {
+            asset_id: uuid::Uuid::from_u128(1),
+            file_name: "screenshot.pdf".into(),
+        }],
+    };
+    client
+        .create_support_ticket(&input, "support-file-request-1")
+        .await
+        .unwrap();
+    let filters = ChangeFilters {
+        resource_types: vec!["release".into(), "inquiry".into()],
+        operations: vec!["update".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        client.changes(&filters, Some("9"), None, 50).await.unwrap()["next_after"],
+        "10"
+    );
+    task.abort();
+}
+#[tokio::test]
+async fn sse_client_parses_comments_multiline_json_and_reconnection_ids() {
+    use audeniq_b2b_sdk::ChangeFilters;
+    async fn stream(
+        h: HeaderMap,
+        axum::extract::Query(q): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+    ) -> impl axum::response::IntoResponse {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(h["accept"], "text/event-stream");
+        assert_eq!(q["after"], "9");
+        assert!(!q.contains_key("access_token"));
+        (
+            [("content-type", "text/event-stream")],
+            ": keep-alive\n\nid: 10\nevent: changes\ndata: {\"next_after\":\"10\",\ndata: \"items\":[]}\n\nevent: end\r\ndata: {\"reason\":\"lifetime\"}\r\n\r\n",
+        )
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/sync/stream", get(stream))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut stream = client
+        .change_stream(&ChangeFilters::default(), Some("9"), 50)
+        .await
+        .unwrap();
+    let page = stream.next_event().await.unwrap().unwrap();
+    assert_eq!(page.event, "changes");
+    assert_eq!(page.id.as_deref(), Some("10"));
+    assert_eq!(page.data["next_after"], "10");
+    assert_eq!(stream.next_event().await.unwrap().unwrap().event, "end");
+    assert!(stream.next_event().await.unwrap().is_none());
+    assert_eq!(
+        client
+            .change_stream(&ChangeFilters::default(), Some("not-a-cursor"), 50)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "SDK_CURSOR_INVALID"
+    );
+    task.abort();
+}
+#[tokio::test]
+async fn sse_client_refuses_mismatched_cursors() {
+    async fn stream() -> impl axum::response::IntoResponse {
+        (
+            [("content-type", "text/event-stream")],
+            "id: 11\nevent: checkpoint\ndata: {\"next_after\":\"12\",\"items\":[]}\n\n",
+        )
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/sync/stream", get(stream))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut stream = client
+        .change_stream(&Default::default(), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.next_event().await.unwrap_err().code,
+        "SDK_STREAM_CURSOR_MISMATCH"
+    );
+    task.abort();
+}
