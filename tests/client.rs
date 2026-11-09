@@ -337,7 +337,7 @@ async fn lifecycle_sdk_preserves_uri_and_metadata_preconditions() {
         axum::serve(listener, app).await.unwrap();
     });
     let client = Client::new(&base, "client", "secret").unwrap();
-    let release = uuid::Uuid::new_v4();
+    let release = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
     client
         .set_release_link_uri(
             release,
