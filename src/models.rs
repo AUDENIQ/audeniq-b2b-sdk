@@ -151,3 +151,81 @@ pub struct UgcPolicy {
     pub require_exclusive_master: bool,
     pub rules: Vec<DistributionRule>,
 }
+
+/// URLs can contain short-lived credentials. This input intentionally does
+/// not implement Debug; the server retains its source URL encrypted.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct MediaIntake {
+    pub protocol: String,
+    pub direction: String,
+    pub external_id: String,
+    pub kind: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EmployeeInput {
+    pub external_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub department: String,
+    pub native_user_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EmployeeUpdate {
+    pub row_version: i64,
+    pub display_name: String,
+    pub department: String,
+    pub employment_status: String,
+    pub native_user_id: Option<Uuid>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmployeeRecord {
+    pub id: Uuid,
+    pub external_id: String,
+    pub display_name: String,
+    pub department: String,
+    pub employment_status: String,
+    pub native_user_id: Option<Uuid>,
+    pub row_version: i64,
+    pub membership: Option<Value>,
+    #[serde(default)]
+    pub operating_permissions: Vec<Value>,
+}
+impl EmployeeRecord {
+    pub fn update(&self) -> EmployeeUpdate {
+        EmployeeUpdate {
+            row_version: self.row_version,
+            display_name: self.display_name.clone(),
+            department: self.department.clone(),
+            employment_status: self.employment_status.clone(),
+            native_user_id: self.native_user_id,
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct FilePush {
+    pub external_id: String,
+    pub protocol: String,
+    pub kind: String,
+    pub content_type: String,
+}
+// Upload grants contain short-lived credentials and deliberately omit Debug.
+#[derive(Clone, Deserialize)]
+pub struct MediaUploadGrant {
+    pub asset_id: Uuid,
+    pub upload_session_id: Uuid,
+    pub expected_key: String,
+    pub grant: ObjectUploadGrant,
+}
+#[derive(Clone, Deserialize)]
+pub struct ObjectUploadGrant {
+    pub url: String,
+    pub method: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub expires_at: String,
+}

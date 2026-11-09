@@ -17,6 +17,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+    employee: Option<Uuid>,
 }
 struct Inner {
     http: Http,
@@ -85,6 +86,7 @@ impl Client {
             .build()
             .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP client unavailable"))?;
         Ok(Self {
+            employee: None,
             inner: Arc::new(Inner {
                 http,
                 base,
@@ -93,6 +95,14 @@ impl Client {
                 token: Mutex::new(None),
             }),
         })
+    }
+    /// Customer-asserted audit attribution. Authentication, approvals and
+    /// resource ACLs continue to use the actual service/user principal.
+    pub fn with_employee(&self, id: Uuid) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            employee: Some(id),
+        }
     }
     fn url(&self, path: &str) -> Result<Url> {
         if !path.starts_with('/')
@@ -200,6 +210,9 @@ impl Client {
                 .bearer_auth(&token);
             if let Some(body) = body {
                 request = request.json(body);
+            }
+            if let Some(employee) = self.employee {
+                request = request.header("x-audeniq-employee-id", employee.to_string());
             }
             if let Some(key) = key {
                 request = request.header("idempotency-key", key);
@@ -396,6 +409,223 @@ impl Client {
             None,
         )
         .await
+    }
+    pub async fn integration_channels(&self) -> Result<Value> {
+        self.get("/integration/channels").await
+    }
+    pub async fn receive_media(&self, value: &MediaIntake, key: &str) -> Result<IdResult> {
+        self.post("/media/intakes", json!(value), Some(key)).await
+    }
+    pub async fn media_intake(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/media/intakes/{id}")).await
+    }
+    pub async fn media_upload_grant(&self, id: Uuid) -> Result<Value> {
+        self.post(
+            &format!("/media/intakes/{id}/upload-grant"),
+            json!({}),
+            None,
+        )
+        .await
+    }
+    pub async fn complete_media(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/media/intakes/{id}/complete"), json!({}), None)
+            .await
+    }
+    pub async fn resume_media(
+        &self,
+        id: Uuid,
+        version: i64,
+        source_url: Option<&str>,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/media/intakes/{id}/resume"),
+            json!({"row_version":version,"source_url":source_url}),
+            None,
+        )
+        .await
+    }
+    pub async fn cancel_media(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/media/intakes/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn register_employee(&self, value: &EmployeeInput) -> Result<IdResult> {
+        self.post("/workforce/employees", json!(value), None).await
+    }
+    pub async fn employees(&self, after: Option<&str>, limit: u16) -> Result<Page<Value>> {
+        self.page("/workforce/employees", after, limit).await
+    }
+    pub async fn employee_by_external_id(&self, external: &str) -> Result<Value> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("external_id", external)
+            .finish();
+        self.get(&format!("/workforce/employees/by-external-id?{query}"))
+            .await
+    }
+    pub async fn employee_access(
+        &self,
+        id: Uuid,
+        version: i64,
+        role: &str,
+        enabled: bool,
+    ) -> Result<Value> {
+        self.put(
+            &format!("/workforce/employees/{id}/access"),
+            json!({"row_version":version,"role":role,"enabled":enabled}),
+        )
+        .await
+    }
+    pub async fn employee(&self, id: Uuid) -> Result<EmployeeRecord> {
+        self.get(&format!("/workforce/employees/{id}")).await
+    }
+    pub async fn update_employee(&self, id: Uuid, value: &EmployeeUpdate) -> Result<Value> {
+        self.put(&format!("/workforce/employees/{id}"), json!(value))
+            .await
+    }
+    pub async fn media_events(&self, id: Uuid, after_version: i64) -> Result<Value> {
+        self.get(&format!(
+            "/media/intakes/{id}/events?after_version={after_version}&limit=100"
+        ))
+        .await
+    }
+    pub async fn employee_events(&self, id: Uuid, after_version: i64) -> Result<Value> {
+        self.get(&format!(
+            "/workforce/employees/{id}/events?after_version={after_version}&limit=100"
+        ))
+        .await
+    }
+    /// Hash and stream the opened file directly to the native signed Push URL.
+    /// The external PUT has no API bearer, does not follow redirects, and is
+    /// not automatically retried. After an UPLOAD_BUSY error, retry only
+    /// complete_media(id); the file may already be stored successfully.
+    pub async fn push_file(
+        &self,
+        info: &FilePush,
+        path: impl AsRef<std::path::Path>,
+        key: &str,
+    ) -> Result<Value> {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut file = tokio::fs::File::open(path).await.map_err(|_| {
+            Error::local(
+                "SDK_FILE_UNAVAILABLE",
+                "Cannot open the selected media file",
+            )
+        })?;
+        let size = file
+            .metadata()
+            .await
+            .map_err(|_| Error::local("SDK_FILE_UNAVAILABLE", "Cannot read media file metadata"))?
+            .len();
+        if size == 0 || size > 536870912 {
+            return Err(Error::local(
+                "SDK_FILE_SIZE",
+                "Media must contain 1–536870912 bytes",
+            ));
+        }
+        let mut hash = Sha256::new();
+        let mut count = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buffer)
+                .await
+                .map_err(|_| Error::local("SDK_FILE_READ", "Cannot read selected media file"))?;
+            if n == 0 {
+                break;
+            }
+            count += n as u64;
+            if count > size {
+                return Err(Error::local(
+                    "SDK_FILE_CHANGED",
+                    "Media file changed while hashing",
+                ));
+            }
+            hash.update(&buffer[..n]);
+        }
+        if count != size {
+            return Err(Error::local(
+                "SDK_FILE_CHANGED",
+                "Media file changed while hashing",
+            ));
+        }
+        let sha256 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let intake = self
+            .receive_media(
+                &MediaIntake {
+                    protocol: info.protocol.clone(),
+                    direction: "PUSH".into(),
+                    external_id: info.external_id.clone(),
+                    kind: info.kind.clone(),
+                    content_type: info.content_type.clone(),
+                    size_bytes: size as i64,
+                    sha256,
+                    source_url: None,
+                },
+                key,
+            )
+            .await?;
+        let grant: MediaUploadGrant =
+            serde_json::from_value(self.media_upload_grant(intake.id).await?).map_err(|_| {
+                Error::local("SDK_UPLOAD_GRANT_INVALID", "Invalid signed upload grant")
+            })?;
+        let target = Url::parse(&grant.grant.url)
+            .map_err(|_| Error::local("SDK_UPLOAD_GRANT_INVALID", "Invalid signed upload URL"))?;
+        let local = matches!(target.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if grant.grant.method != "PUT"
+            || (target.scheme() != "https" && !(target.scheme() == "http" && local))
+            || !target.username().is_empty()
+            || target.password().is_some()
+            || target.fragment().is_some()
+        {
+            return Err(Error::local(
+                "SDK_UPLOAD_GRANT_INVALID",
+                "Signed upload must use HTTPS PUT",
+            ));
+        }
+        let upload = Http::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(1800))
+            .build()
+            .map_err(|_| Error::local("SDK_HTTP_INIT", "Upload client unavailable"))?;
+        let mut request = upload.put(target);
+        for (name, value) in &grant.grant.headers {
+            let name = name.to_ascii_lowercase();
+            if !matches!(
+                name.as_str(),
+                "content-type" | "content-length" | "if-none-match" | "content-md5"
+            ) && !name.starts_with("x-amz-")
+            {
+                return Err(Error::local(
+                    "SDK_UPLOAD_GRANT_INVALID",
+                    "Unexpected signed upload header",
+                ));
+            }
+            request = request.header(name, value);
+        }
+        file.seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|_| Error::local("SDK_FILE_READ", "Cannot rewind selected media file"))?;
+        let response = request
+            .body(reqwest::Body::from(file))
+            .send()
+            .await
+            .map_err(|_| {
+                Error::local(
+                    "SDK_UPLOAD_TRANSPORT",
+                    "Upload outcome is uncertain; inspect intake state before retrying",
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(Error {
+                status: Some(response.status().as_u16()),
+                ..Error::local(
+                    "SDK_UPLOAD_HTTP",
+                    "Storage rejected the signed upload; inspect intake state",
+                )
+            });
+        }
+        self.complete_media(intake.id).await
     }
     pub async fn rights(&self, release: Uuid) -> Result<Value> {
         self.get(&format!("/releases/{release}/rights")).await

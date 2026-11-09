@@ -181,3 +181,110 @@ async fn expired_get_token_is_refreshed_once() {
     assert_eq!(counts.calls.load(Ordering::SeqCst), 2);
     task.abort();
 }
+
+#[tokio::test]
+async fn file_push_streams_to_storage_without_forwarding_api_credentials() {
+    use audeniq_b2b_sdk::FilePush;
+    use axum::{body::Bytes, routing::put};
+    use tokio::{io::AsyncWriteExt, sync::Mutex};
+    use uuid::Uuid;
+    #[derive(Clone)]
+    struct Fixture {
+        base: String,
+        counts: Counts,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let counts = Counts::default();
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let fixture = Fixture {
+        base: base.clone(),
+        counts: counts.clone(),
+        bytes: bytes.clone(),
+    };
+    async fn auth(State(f): State<Fixture>) -> Json<Value> {
+        f.counts.tokens.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"access_token":"test-token","token_type":"Bearer","expires_in":3600}))
+    }
+    async fn queue(h: HeaderMap, Json(v): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(h["idempotency-key"], "file-push-receipt");
+        assert_eq!(
+            h["x-audeniq-employee-id"],
+            "00000000-0000-0000-0000-000000000101"
+        );
+        assert_eq!(v["protocol"], "DDEX");
+        assert_eq!(v["sha256"].as_str().unwrap().len(), 64);
+        Json(json!({"id":"00000000-0000-0000-0000-000000000102","status":"PENDING"}))
+    }
+    async fn grant(State(f): State<Fixture>, h: HeaderMap) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        Json(
+            json!({"asset_id":"00000000-0000-0000-0000-000000000103","upload_session_id":"00000000-0000-0000-0000-000000000104","expected_key":"quarantine/fixture","grant":{"method":"PUT","url":format!("{}/object",f.base),"headers":{"content-type":"audio/wav","content-length":"21","x-amz-meta-upload-nonce":"fixture-nonce"},"expires_at":"2030-01-01T00:00:00Z"}}),
+        )
+    }
+    async fn receive(
+        State(f): State<Fixture>,
+        h: HeaderMap,
+        body: Bytes,
+    ) -> axum::http::StatusCode {
+        assert!(!h.contains_key("authorization"));
+        assert!(!h.contains_key("cookie"));
+        assert!(!h.contains_key("x-audeniq-employee-id"));
+        assert_eq!(h["x-amz-meta-upload-nonce"], "fixture-nonce");
+        *f.bytes.lock().await = body.to_vec();
+        axum::http::StatusCode::OK
+    }
+    async fn complete(State(f): State<Fixture>, h: HeaderMap) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(*f.bytes.lock().await, b"native-audio-fixture!");
+        f.counts.calls.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"status":"READY"}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(auth))
+        .route("/v1/apps/b2b/media/intakes", post(queue))
+        .route("/v1/apps/b2b/media/intakes/{id}/upload-grant", post(grant))
+        .route("/v1/apps/b2b/media/intakes/{id}/complete", post(complete))
+        .route("/object", put(receive))
+        .with_state(fixture);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("audeniq-sdk-file-{}-{stamp}", std::process::id()));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+        .unwrap();
+    file.write_all(b"native-audio-fixture!").await.unwrap();
+    drop(file);
+    let client = Client::new(&format!("{base}/v1/apps/b2b"), "client", "secret")
+        .unwrap()
+        .with_employee(Uuid::parse_str("00000000-0000-0000-0000-000000000101").unwrap());
+    let result = client
+        .push_file(
+            &FilePush {
+                external_id: "ERN-MSG-A1".into(),
+                protocol: "DDEX".into(),
+                kind: "AUDIO".into(),
+                content_type: "audio/wav".into(),
+            },
+            &path,
+            "file-push-receipt",
+        )
+        .await;
+    tokio::fs::remove_file(&path).await.unwrap();
+    server.abort();
+    let result = result.unwrap();
+    assert_eq!(result["status"], "READY");
+    assert_eq!(counts.tokens.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.calls.load(Ordering::SeqCst), 1);
+}
