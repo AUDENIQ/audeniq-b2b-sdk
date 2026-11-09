@@ -229,3 +229,11 @@ pub struct ObjectUploadGrant {
     pub headers: std::collections::BTreeMap<String, String>,
     pub expires_at: String,
 }
+
+/// Exact XML can contain private metadata and signed source descriptors.
+#[derive(Clone, Serialize)]
+pub struct DdexMessage {
+    pub external_id: String,
+    pub xml: String,
+    pub release_id: Option<Uuid>,
+}

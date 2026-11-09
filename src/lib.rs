@@ -410,6 +410,22 @@ impl Client {
         )
         .await
     }
+    pub async fn ddex_profiles(&self) -> Result<Value> {
+        self.get("/ddex/profiles").await
+    }
+    pub async fn validate_ddex_message(&self, xml: &str) -> Result<Value> {
+        self.post("/ddex/messages/validate", json!({"xml":xml}), None)
+            .await
+    }
+    pub async fn receive_ddex_message(&self, value: &DdexMessage, key: &str) -> Result<IdResult> {
+        self.post("/ddex/messages", json!(value), Some(key)).await
+    }
+    pub async fn ddex_message(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/ddex/messages/{id}")).await
+    }
+    pub async fn ddex_messages(&self, after: Option<&str>, limit: u16) -> Result<Page<Value>> {
+        self.page("/ddex/messages", after, limit).await
+    }
     pub async fn integration_channels(&self) -> Result<Value> {
         self.get("/integration/channels").await
     }
