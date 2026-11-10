@@ -69,3 +69,20 @@ Use `BusinessVerificationSubmission` with `expected_version` and an external ID.
 ## Support attachments and change streams (0.8)
 
 Use typed support ticket/message inputs with admitted DOCUMENT asset IDs and receipt-backed keys. `download_support_attachment` verifies the immutable SHA-256 before returning bytes. `ChangeFilters` works with both `changes` pages and `change_stream`. Persist an event ID only after processing its page, including empty checkpoint pages; reconnect explicitly with the same filters. Own ACL invalidations bypass filters. The stream parser bounds frames and validates cursor IDs. Tokens remain in Authorization headers.
+
+## DDEX version selection (0.9)
+
+`ddex_capabilities()` returns typed per-profile capabilities. ERN 3.8, 3.8.1,
+3.8.2, 3.8.3, 4.0, 4.1, 4.1.1, 4.2, 4.3, 4.3.1 and 4.3.2 are separate
+`DdexProfile` variants, alongside MEAD 1.1 and RDR-N 1.5.
+
+Use `validate_ddex_message_for(DdexProfile::Ern432, xml)`,
+`receive_ddex_message_for`, `validate_ern_for` or `queue_ern_for` to pin the
+exact expected source profile. These methods send `expected_profile` and keep
+XML bytes unchanged. Mismatches fail rather than selecting an older version.
+Existing methods continue to auto-detect the exact root namespace.
+
+Schema validation/retention, native release intake and DSP output are distinct
+capabilities. Check `native_intake_message_types` and `outbound_generation`;
+a valid PurgeReleaseMessage is evidence, not an automatic cancellation command.
+Native intake still needs registered asset UUIDs and explicit artist mappings.

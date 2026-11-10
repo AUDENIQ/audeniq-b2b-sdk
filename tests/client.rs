@@ -634,3 +634,73 @@ async fn sse_client_refuses_mismatched_cursors() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn ddex_profiles_and_exact_version_pins_are_sent_without_xml_conversion() {
+    use audeniq_b2b_sdk::{DdexMessage, DdexProfile, ErnIntake};
+    async fn profiles() -> Json<Value> {
+        Json(
+            json!({"profiles":[{"profile":"ERN_432","namespace":"http://ddex.net/xml/ern/432","version":"4.3.2","validation":"FULL_OFFLINE_XSD","message_types":["NewReleaseMessage","PurgeReleaseMessage"],"native_release_intake":true,"outbound_generation":false,"latest_recommended_ern":true}],"recommended_ern_profile":"ERN_432","native_intake_message_types":["NewReleaseMessage"],"max_xml_bytes":8388608}),
+        )
+    }
+    async fn pinned(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(body["expected_profile"], "ERN_432");
+        assert_eq!(body["xml"], "<exact-original-xml/>");
+        Json(json!({"id":"00000000-0000-0000-0000-000000000001","profile":"ERN_432"}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/ddex/profiles", get(profiles))
+        .route("/v1/apps/b2b/ddex/messages/validate", post(pinned))
+        .route("/v1/apps/b2b/ddex/messages", post(pinned))
+        .route("/v1/apps/b2b/ddex/validate", post(pinned))
+        .route("/v1/apps/b2b/ddex/intakes", post(pinned))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let capabilities = client.ddex_capabilities().await.unwrap();
+    assert_eq!(capabilities.recommended_ern_profile, DdexProfile::Ern432);
+    assert_eq!(capabilities.profiles[0].version, "4.3.2");
+    assert!(!capabilities.profiles[0].outbound_generation);
+    client
+        .validate_ddex_message_for(DdexProfile::Ern432, "<exact-original-xml/>")
+        .await
+        .unwrap();
+    let message = DdexMessage {
+        external_id: "example".into(),
+        xml: "<exact-original-xml/>".into(),
+        release_id: None,
+    };
+    client
+        .receive_ddex_message_for(DdexProfile::Ern432, &message, "version-pin-archive")
+        .await
+        .unwrap();
+    let intake = ErnIntake {
+        xml: message.xml,
+        assets: Default::default(),
+        artists: Default::default(),
+        label_id: None,
+    };
+    client
+        .validate_ern_for(DdexProfile::Ern432, &intake)
+        .await
+        .unwrap();
+    client
+        .queue_ern_for(DdexProfile::Ern432, &intake, "version-pin-intake")
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&DdexProfile::Ern382).unwrap(),
+        "\"ERN_382\""
+    );
+    task.abort();
+}

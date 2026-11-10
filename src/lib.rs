@@ -892,6 +892,46 @@ impl Client {
         self.page(&format!("/releases/{release}/rdr-sales"), after, limit)
             .await
     }
+    pub async fn ddex_capabilities(&self) -> Result<DdexCapabilities> {
+        self.get("/ddex/profiles").await
+    }
+    pub async fn validate_ddex_message_for(
+        &self,
+        profile: DdexProfile,
+        xml: &str,
+    ) -> Result<Value> {
+        self.post(
+            "/ddex/messages/validate",
+            json!({"xml":xml,"expected_profile":profile}),
+            None,
+        )
+        .await
+    }
+    pub async fn receive_ddex_message_for(
+        &self,
+        profile: DdexProfile,
+        value: &DdexMessage,
+        key: &str,
+    ) -> Result<IdResult> {
+        let mut body = json!(value);
+        body["expected_profile"] = json!(profile);
+        self.post("/ddex/messages", body, Some(key)).await
+    }
+    pub async fn validate_ern_for(&self, profile: DdexProfile, value: &ErnIntake) -> Result<Value> {
+        let mut body = json!(value);
+        body["expected_profile"] = json!(profile);
+        self.post("/ddex/validate", body, None).await
+    }
+    pub async fn queue_ern_for(
+        &self,
+        profile: DdexProfile,
+        value: &ErnIntake,
+        key: &str,
+    ) -> Result<IdResult> {
+        let mut body = json!(value);
+        body["expected_profile"] = json!(profile);
+        self.post("/ddex/intakes", body, Some(key)).await
+    }
     pub async fn ddex_profiles(&self) -> Result<Value> {
         self.get("/ddex/profiles").await
     }
