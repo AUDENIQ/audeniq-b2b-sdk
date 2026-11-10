@@ -414,3 +414,53 @@ pub struct ChangeEvent {
     pub id: Option<String>,
     pub data: Value,
 }
+
+/// Exact, server-pinned schema profiles. Validation and native application
+/// capabilities are reported independently by `/ddex/profiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DdexProfile {
+    #[serde(rename = "ERN_38")]
+    Ern38,
+    #[serde(rename = "ERN_381")]
+    Ern381,
+    #[serde(rename = "ERN_382")]
+    Ern382,
+    #[serde(rename = "ERN_383")]
+    Ern383,
+    #[serde(rename = "ERN_40")]
+    Ern40,
+    #[serde(rename = "ERN_41")]
+    Ern41,
+    #[serde(rename = "ERN_411")]
+    Ern411,
+    #[serde(rename = "ERN_42")]
+    Ern42,
+    #[serde(rename = "ERN_43")]
+    Ern43,
+    #[serde(rename = "ERN_431")]
+    Ern431,
+    #[serde(rename = "ERN_432")]
+    Ern432,
+    #[serde(rename = "MEAD_11")]
+    Mead11,
+    #[serde(rename = "RDR_N_15")]
+    RdrN15,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct DdexProfileCapabilities {
+    pub profile: DdexProfile,
+    pub namespace: String,
+    pub version: String,
+    pub validation: String,
+    pub message_types: Vec<String>,
+    pub native_release_intake: bool,
+    pub outbound_generation: bool,
+    pub latest_recommended_ern: bool,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct DdexCapabilities {
+    pub profiles: Vec<DdexProfileCapabilities>,
+    pub recommended_ern_profile: DdexProfile,
+    pub native_intake_message_types: Vec<String>,
+    pub max_xml_bytes: usize,
+}
