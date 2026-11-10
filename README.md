@@ -48,3 +48,41 @@ For Pull, call `receive_media` with `MediaIntake { direction: "PULL".into(), sou
 Version 0.3 adds `ddex_profiles`, `validate_ddex_message`, `receive_ddex_message`, `ddex_message`, and `ddex_messages` for full offline XSD validation and immutable exchange receipts. `DdexMessage` carries an external reference, exact original XML and optional native release ID. RECEIVED / NOT_APPLIED confirms validated retention only; it does not apply MEAD changes, create rights, send DSP messages or post RDR revenue. RDR-N evidence additionally requires `settlement:read`. Read `/ddex/guide` before using these APIs.
 
 Version 0.4 adds `preview_ddex_application`, `apply_ddex_application`, `ddex_application`, and `rdr_sales`. Send current native release row versions in `DdexApplication`, review the preview, then return its exact confirmation hash with an idempotency key. MEAD changes remain drafts requiring native review. RDR requires the additional opt-in `settlement:import` scope and `settlement:read`; source review, bank receipts and actual ledger posting are separate. Sales reports preserve combined territory sets without multiplying units by country. `MediaIntake::pull_https` accepts a customer-generated final signed HTTPS URL from S3/R2 or another object store; Push uses AUDENIQ's own configured store (R2 deployment example provided). Contracts are negotiated per customer; importing a report does not create a charge or change contract fees.
+
+Version 0.5 adds catalog-transfer preview/queue/verification, per-integration
+certification submission, artist profile and platform-page settings, public artist
+and release page lifecycle, permanent URI changes, pre-release metadata and pitch
+eligibility/revision. Use `PageUri.expected_slug`, profile/release `row_version`
+and the pitch `updated_at` precondition to prevent overwriting concurrent edits.
+Page deletion unpublishes while retaining URI ownership; explicit save restores.
+Certification accepts native evidence and still requires independent AUDENIQ
+review. It never enables live DSP delivery by itself.
+
+## Headless workflows (0.6)
+
+Use `preview_business_action` then explicit `execute_business_action`; reconcile RUNNING/UNCERTAIN through `business_action` before creating another intent. `release_compliance`, `record_partner_rights_check`, guardian consent and signing session methods preserve native verification and review. Signer tokens travel only in JSON bodies. The production identity-provider adapter is not yet implemented. Customer attestations never create native rights grants or bypass review.
+
+## Business verification (0.7)
+
+Use `BusinessVerificationSubmission` with `expected_version` and an external ID. `submit_business_verification`, `business_profile`, `business_verification` and `business_verification_history` keep customer submissions separate from staff approval. `download_business_evidence` accepts the immutable evidence digest, verifies downloaded bytes and enforces a 20 MiB bound. Before service activation, the organization OWNER uses the native organization onboarding APIs documented in `docs/B2B_BUSINESS_VERIFICATION.md`.
+
+## Support attachments and change streams (0.8)
+
+Use typed support ticket/message inputs with admitted DOCUMENT asset IDs and receipt-backed keys. `download_support_attachment` verifies the immutable SHA-256 before returning bytes. `ChangeFilters` works with both `changes` pages and `change_stream`. Persist an event ID only after processing its page, including empty checkpoint pages; reconnect explicitly with the same filters. Own ACL invalidations bypass filters. The stream parser bounds frames and validates cursor IDs. Tokens remain in Authorization headers.
+
+## DDEX version selection (0.9)
+
+`ddex_capabilities()` returns typed per-profile capabilities. ERN 3.8, 3.8.1,
+3.8.2, 3.8.3, 4.0, 4.1, 4.1.1, 4.2, 4.3, 4.3.1 and 4.3.2 are separate
+`DdexProfile` variants, alongside MEAD 1.1 and RDR-N 1.5.
+
+Use `validate_ddex_message_for(DdexProfile::Ern432, xml)`,
+`receive_ddex_message_for`, `validate_ern_for` or `queue_ern_for` to pin the
+exact expected source profile. These methods send `expected_profile` and keep
+XML bytes unchanged. Mismatches fail rather than selecting an older version.
+Existing methods continue to auto-detect the exact root namespace.
+
+Schema validation/retention, native release intake and DSP output are distinct
+capabilities. Check `native_intake_message_types` and `outbound_generation`;
+a valid PurgeReleaseMessage is evidence, not an automatic cancellation command.
+Native intake still needs registered asset UUIDs and explicit artist mappings.

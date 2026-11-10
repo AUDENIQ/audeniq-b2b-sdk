@@ -21,6 +21,7 @@ pub struct Client {
 }
 struct Inner {
     http: Http,
+    stream_http: Http,
     base: Url,
     client_id: String,
     client_secret: String,
@@ -57,6 +58,443 @@ impl Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 impl Client {
+    pub async fn create_support_ticket(
+        &self,
+        input: &SupportTicketInput,
+        key: &str,
+    ) -> Result<Value> {
+        self.post("/support/tickets", json!(input), Some(key)).await
+    }
+    pub async fn reply_support_ticket(
+        &self,
+        id: Uuid,
+        input: &SupportMessageInput,
+        key: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/support/tickets/{id}/messages"),
+            json!(input),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn reopen_support_ticket(
+        &self,
+        id: Uuid,
+        input: &SupportMessageInput,
+        key: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/support/tickets/{id}/reopen"),
+            json!(input),
+            Some(key),
+        )
+        .await
+    }
+    pub async fn support_messages(
+        &self,
+        id: Uuid,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Value> {
+        let mut url = self.url(&format!("/support/tickets/{id}/messages"))?;
+        if !(1..=100).contains(&limit) {
+            return Err(Error::local("SDK_PAGE_INVALID", "Use limit 1-100"));
+        }
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                q.append_pair("after", after);
+            }
+        }
+        self.get(&url.as_str()[self.inner.base.as_str().len()..])
+            .await
+    }
+    pub async fn download_support_attachment(
+        &self,
+        ticket: Uuid,
+        message: Uuid,
+        asset: Uuid,
+        sha256: &str,
+    ) -> Result<Vec<u8>> {
+        self.download_document(
+            &format!("/support/tickets/{ticket}/messages/{message}/attachments/{asset}"),
+            sha256,
+        )
+        .await
+    }
+    fn changes_url(
+        &self,
+        path: &str,
+        filters: &ChangeFilters,
+        after: Option<&str>,
+        until: Option<&str>,
+        limit: u16,
+    ) -> Result<Url> {
+        if !(1..=500).contains(&limit) {
+            return Err(Error::local("SDK_PAGE_INVALID", "Use limit 1-500"));
+        }
+        for cursor in [after, until].into_iter().flatten() {
+            if cursor.is_empty()
+                || cursor.len() > 19
+                || !cursor.bytes().all(|b| b.is_ascii_digit())
+                || cursor.parse::<i64>().is_err()
+            {
+                return Err(Error::local(
+                    "SDK_CURSOR_INVALID",
+                    "Use a nonnegative decimal-string cursor",
+                ));
+            }
+        }
+        let mut url = self.url(path)?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                q.append_pair("after", after);
+            }
+            if let Some(until) = until {
+                q.append_pair("until", until);
+            }
+            if !filters.resource_types.is_empty() {
+                q.append_pair("resource_types", &filters.resource_types.join(","));
+            }
+            if !filters.operations.is_empty() {
+                q.append_pair("operations", &filters.operations.join(","));
+            }
+            if let Some(id) = filters.release_id {
+                q.append_pair("release_id", &id.to_string());
+            }
+            if let Some(id) = filters.artist_id {
+                q.append_pair("artist_id", &id.to_string());
+            }
+        }
+        Ok(url)
+    }
+    pub async fn changes(
+        &self,
+        filters: &ChangeFilters,
+        after: Option<&str>,
+        until: Option<&str>,
+        limit: u16,
+    ) -> Result<Value> {
+        let url = self.changes_url("/sync/changes", filters, after, until, limit)?;
+        self.get(&url.as_str()[self.inner.base.as_str().len()..])
+            .await
+    }
+    /// Reconnection is explicit: persist processed event IDs, retain the same
+    /// filters and pass the checkpoint back as after. Tokens never enter URLs.
+    pub async fn change_stream(
+        &self,
+        filters: &ChangeFilters,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<ChangeStream> {
+        let url = self.changes_url("/sync/stream", filters, after, None, limit)?;
+        let mut request = self
+            .inner
+            .stream_http
+            .get(url)
+            .bearer_auth(self.token().await?)
+            .header("accept", "text/event-stream");
+        if let Some(employee) = self.employee {
+            request = request.header("x-audeniq-employee-id", employee.to_string());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| Error::local("SDK_STREAM_TRANSPORT", "Stream connection unavailable"))?;
+        if !response.status().is_success() {
+            return Err(Error {
+                status: Some(response.status().as_u16()),
+                ..Error::local("SDK_STREAM_REJECTED", "Stream access refused")
+            });
+        }
+        if !response
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|m| m.starts_with("text/event-stream"))
+        {
+            return Err(Error::local(
+                "SDK_STREAM_INVALID",
+                "Expected an event stream",
+            ));
+        }
+        Ok(ChangeStream {
+            response,
+            buffer: Vec::new(),
+        })
+    }
+    pub async fn business_profile(&self) -> Result<Value> {
+        self.get("/company/business-profile").await
+    }
+    pub async fn submit_business_verification(
+        &self,
+        input: &BusinessVerificationSubmission,
+    ) -> Result<Value> {
+        self.post("/company/business-verifications", json!(input), None)
+            .await
+    }
+    pub async fn business_verification(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/company/business-verifications/{id}"))
+            .await
+    }
+    pub async fn business_verification_history(
+        &self,
+        after_version: i64,
+        limit: u16,
+    ) -> Result<Value> {
+        if after_version < 0 || !(1..=100).contains(&limit) {
+            return Err(Error::local(
+                "SDK_PAGE_INVALID",
+                "Use a nonnegative version and limit 1-100",
+            ));
+        }
+        self.get(&format!(
+            "/company/business-verifications?after_version={after_version}&limit={limit}"
+        ))
+        .await
+    }
+    /// Private authenticated download, bounded to 20 MiB and checked against
+    /// the immutable submission's evidence SHA-256. Does not write a local file.
+    pub async fn download_business_evidence(
+        &self,
+        id: Uuid,
+        asset: Uuid,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>> {
+        self.download_document(
+            &format!("/company/business-verifications/{id}/evidence/{asset}"),
+            expected_sha256,
+        )
+        .await
+    }
+    async fn download_document(&self, path: &str, expected_sha256: &str) -> Result<Vec<u8>> {
+        use sha2::Digest;
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(Error::local(
+                "SDK_DIGEST_INVALID",
+                "Use the evidence SHA-256 from the submission",
+            ));
+        }
+        let mut request = self
+            .inner
+            .http
+            .get(self.url(path)?)
+            .bearer_auth(self.token().await?);
+        if let Some(employee) = self.employee {
+            request = request.header("x-audeniq-employee-id", employee.to_string());
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| Error::local("SDK_EVIDENCE_TRANSPORT", "Evidence download unavailable"))?;
+        if !response.status().is_success() {
+            return Err(Error {
+                status: Some(response.status().as_u16()),
+                ..Error::local("SDK_EVIDENCE_REJECTED", "Evidence access refused")
+            });
+        }
+        let max = 20 * 1024 * 1024;
+        if response.content_length().is_some_and(|n| n > max as u64) {
+            return Err(Error::local(
+                "SDK_EVIDENCE_TOO_LARGE",
+                "Document exceeds 20 MiB",
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::local("SDK_EVIDENCE_TRANSPORT", "Evidence download incomplete"))?
+        {
+            if bytes.len() + chunk.len() > max {
+                return Err(Error::local(
+                    "SDK_EVIDENCE_TOO_LARGE",
+                    "Document exceeds 20 MiB",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let digest = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if digest != expected_sha256 {
+            return Err(Error::local(
+                "SDK_EVIDENCE_DIGEST_MISMATCH",
+                "Document bytes differ from the submission",
+            ));
+        }
+        Ok(bytes)
+    }
+    /// Immutable preview; no native effect until explicit execute_business_action.
+    pub async fn preview_business_action(
+        &self,
+        action: &str,
+        parameters: Value,
+    ) -> Result<BusinessActionPreview> {
+        self.post(
+            "/actions/preview",
+            json!({"action":action,"parameters":parameters}),
+            None,
+        )
+        .await
+    }
+    /// Never auto-retries. On an uncertain transport outcome read the preview ID first.
+    pub async fn execute_business_action(&self, confirmation_token: &str) -> Result<Value> {
+        self.post(
+            "/actions",
+            json!({"confirmation_token":confirmation_token,"confirmed":true}),
+            None,
+        )
+        .await
+    }
+    pub async fn business_action(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/actions/{id}")).await
+    }
+    pub async fn cancel_business_action(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/actions/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn release_compliance(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/compliance")).await
+    }
+    pub async fn record_partner_rights_check(
+        &self,
+        release: Uuid,
+        input: &PartnerRightsCheck,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/partner-rights-checks"),
+            json!(input),
+            None,
+        )
+        .await
+    }
+    pub async fn revoke_partner_rights_check(
+        &self,
+        release: Uuid,
+        check: Uuid,
+        reason: &str,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/partner-rights-checks/{check}/revoke"),
+            json!({"reason":reason}),
+            None,
+        )
+        .await
+    }
+    pub async fn guardian_consent(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/guardian-consent"))
+            .await
+    }
+    pub async fn request_guardian_consent(
+        &self,
+        release: Uuid,
+        input: &GuardianConsentRequest,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/releases/{release}/guardian-consent"),
+            json!(input),
+            None,
+        )
+        .await
+    }
+    /// Token travels in the request body, never a request URL.
+    pub async fn signing_session(&self, token: &str) -> Result<Value> {
+        self.post("/signing-sessions/view", json!({"token":token}), None)
+            .await
+    }
+    pub async fn verify_signer_identity(&self, token: &str, transaction_id: &str) -> Result<Value> {
+        self.post(
+            "/signing-sessions/identity",
+            json!({"token":token,"input":{"transaction_id":transaction_id}}),
+            None,
+        )
+        .await
+    }
+    pub async fn sign_verified_session(&self, token: &str, input: &Value) -> Result<Value> {
+        self.post(
+            "/signing-sessions/sign",
+            json!({"token":token,"input":input}),
+            None,
+        )
+        .await
+    }
+    pub async fn decline_signing_session(&self, token: &str, reason: &str) -> Result<Value> {
+        self.post(
+            "/signing-sessions/decline",
+            json!({"token":token,"input":{"reason":reason}}),
+            None,
+        )
+        .await
+    }
+    pub async fn create_signing_request(&self, input: &Value) -> Result<Value> {
+        self.post("/signing-requests", input.clone(), None).await
+    }
+    pub async fn reissue_signing_request(&self, id: Uuid, channel: &str) -> Result<Value> {
+        self.post(
+            &format!("/signing-requests/{id}/reissue"),
+            json!({"channel":channel}),
+            None,
+        )
+        .await
+    }
+    pub async fn cancel_signing_request(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/signing-requests/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn document(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/documents/{id}")).await
+    }
+    pub async fn create_document(&self, input: &Value) -> Result<Value> {
+        self.post("/documents", input.clone(), None).await
+    }
+    pub async fn check_document(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/documents/{id}/check"), json!({}), None)
+            .await
+    }
+    pub async fn sign_document(&self, id: Uuid, input: &Value) -> Result<Value> {
+        self.post(&format!("/documents/{id}/sign"), input.clone(), None)
+            .await
+    }
+    pub async fn attach_document_proof(&self, id: Uuid, input: &Value) -> Result<Value> {
+        self.post(&format!("/documents/{id}/proof"), input.clone(), None)
+            .await
+    }
+    pub async fn withdraw_document_proof(&self, id: Uuid) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/documents/{id}/proof"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn release_application(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/application")).await
+    }
+    pub async fn save_release_application(&self, release: Uuid, input: &Value) -> Result<Value> {
+        self.put(&format!("/releases/{release}/application"), input.clone())
+            .await
+    }
+    pub async fn asset(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/assets/{id}")).await
+    }
+    pub async fn cancel_upload(&self, id: Uuid) -> Result<Value> {
+        self.post(&format!("/uploads/{id}/cancel"), json!({}), None)
+            .await
+    }
+    pub async fn release_automation(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/automation")).await
+    }
     /// HTTPS is required except for loopback HTTP used by local integration tests.
     pub fn new(
         base_url: &str,
@@ -85,10 +523,17 @@ impl Client {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP client unavailable"))?;
+        let stream_http = Http::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP stream client unavailable"))?;
         Ok(Self {
             employee: None,
             inner: Arc::new(Inner {
                 http,
+                stream_http,
                 base,
                 client_id: client_id.into(),
                 client_secret: client_secret.into(),
@@ -447,6 +892,46 @@ impl Client {
         self.page(&format!("/releases/{release}/rdr-sales"), after, limit)
             .await
     }
+    pub async fn ddex_capabilities(&self) -> Result<DdexCapabilities> {
+        self.get("/ddex/profiles").await
+    }
+    pub async fn validate_ddex_message_for(
+        &self,
+        profile: DdexProfile,
+        xml: &str,
+    ) -> Result<Value> {
+        self.post(
+            "/ddex/messages/validate",
+            json!({"xml":xml,"expected_profile":profile}),
+            None,
+        )
+        .await
+    }
+    pub async fn receive_ddex_message_for(
+        &self,
+        profile: DdexProfile,
+        value: &DdexMessage,
+        key: &str,
+    ) -> Result<IdResult> {
+        let mut body = json!(value);
+        body["expected_profile"] = json!(profile);
+        self.post("/ddex/messages", body, Some(key)).await
+    }
+    pub async fn validate_ern_for(&self, profile: DdexProfile, value: &ErnIntake) -> Result<Value> {
+        let mut body = json!(value);
+        body["expected_profile"] = json!(profile);
+        self.post("/ddex/validate", body, None).await
+    }
+    pub async fn queue_ern_for(
+        &self,
+        profile: DdexProfile,
+        value: &ErnIntake,
+        key: &str,
+    ) -> Result<IdResult> {
+        let mut body = json!(value);
+        body["expected_profile"] = json!(profile);
+        self.post("/ddex/intakes", body, Some(key)).await
+    }
     pub async fn ddex_profiles(&self) -> Result<Value> {
         self.get("/ddex/profiles").await
     }
@@ -738,6 +1223,206 @@ impl Client {
     pub async fn import_status(&self, id: Uuid) -> Result<Value> {
         self.get(&format!("/ddex/intakes/{id}")).await
     }
+
+    pub async fn marketing_capabilities(&self) -> Result<Value> {
+        self.get("/marketing/capabilities").await
+    }
+    pub async fn artist_page(&self, artist: Uuid) -> Result<Value> {
+        self.get(&format!("/artists/{artist}/page")).await
+    }
+    pub async fn save_artist_page(
+        &self,
+        artist: Uuid,
+        settings: &ArtistPageSettings,
+    ) -> Result<Value> {
+        self.put(&format!("/artists/{artist}/page"), json!(settings))
+            .await
+    }
+    pub async fn delete_artist_page(&self, artist: Uuid) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/artists/{artist}/page"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn set_artist_page_uri(&self, artist: Uuid, uri: &PageUri) -> Result<Value> {
+        self.put(&format!("/artists/{artist}/page/uri"), json!(uri))
+            .await
+    }
+    pub async fn artist_profile(&self, artist: Uuid) -> Result<Value> {
+        self.get(&format!("/artists/{artist}/profile")).await
+    }
+    pub async fn save_artist_profile(
+        &self,
+        artist: Uuid,
+        row_version: i64,
+        name: Option<&str>,
+        profile: Value,
+    ) -> Result<Value> {
+        let mut body = json!({"row_version":row_version,"profile":profile});
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        self.put(&format!("/artists/{artist}/profile"), body).await
+    }
+    pub async fn artist_platform_pages(&self, artist: Uuid) -> Result<Value> {
+        self.get(&format!("/artists/{artist}/pages")).await
+    }
+    pub async fn save_artist_platform_pages(
+        &self,
+        artist: Uuid,
+        links: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Value> {
+        self.put(&format!("/artists/{artist}/pages"), json!({"links":links}))
+            .await
+    }
+    pub async fn unlink_artist_platform_page(&self, artist: Uuid, platform: &str) -> Result<Value> {
+        if ![
+            "spotify", "apple", "melon", "genie", "flo", "bugs", "vibe", "youtube",
+        ]
+        .contains(&platform)
+        {
+            return Err(Error::local(
+                "SDK_PLATFORM_INVALID",
+                "Unknown artist platform",
+            ));
+        }
+        self.request(
+            Method::DELETE,
+            &format!("/artists/{artist}/pages/{platform}"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn release_link(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/release-link")).await
+    }
+    pub async fn save_release_link(
+        &self,
+        release: Uuid,
+        settings: &ReleaseLinkSettings,
+    ) -> Result<Value> {
+        self.put(
+            &format!("/releases/{release}/release-link"),
+            json!(settings),
+        )
+        .await
+    }
+    pub async fn delete_release_link(&self, release: Uuid) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/releases/{release}/release-link"),
+            None,
+            None,
+        )
+        .await
+    }
+    pub async fn set_release_link_uri(&self, release: Uuid, uri: &PageUri) -> Result<Value> {
+        self.put(&format!("/releases/{release}/smart-link/uri"), json!(uri))
+            .await
+    }
+    pub async fn pre_release_settings(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/pre-release")).await
+    }
+    pub async fn save_pre_release_settings(
+        &self,
+        release: Uuid,
+        settings: &PreReleaseSettings,
+    ) -> Result<Value> {
+        self.put(&format!("/releases/{release}/pre-release"), json!(settings))
+            .await
+    }
+    pub async fn clear_pre_release_settings(
+        &self,
+        release: Uuid,
+        row_version: i64,
+    ) -> Result<Value> {
+        self.request(
+            Method::DELETE,
+            &format!("/releases/{release}/pre-release"),
+            Some(&json!({"row_version":row_version})),
+            None,
+        )
+        .await
+    }
+    /// Only before AUDENIQ starts review. Use the exact updated_at from GET pitch.
+    pub async fn revise_playlist_pitch(
+        &self,
+        release: Uuid,
+        expected_updated_at: &str,
+        pitch: &Value,
+    ) -> Result<Value> {
+        self.put(
+            &format!("/releases/{release}/pitch/content"),
+            json!({"expected_updated_at":expected_updated_at,"pitch":pitch}),
+        )
+        .await
+    }
+    pub async fn pitch_eligibility(&self, release: Uuid) -> Result<Value> {
+        self.get(&format!("/releases/{release}/pitch/eligibility"))
+            .await
+    }
+    pub async fn certification_requirements(&self) -> Result<Value> {
+        self.get("/integration/certification-requirements").await
+    }
+    pub async fn create_certification(
+        &self,
+        settings: &IntegrationCertification,
+    ) -> Result<IdResult> {
+        self.post("/integration/certifications", json!(settings), None)
+            .await
+    }
+    pub async fn certification(&self, id: Uuid) -> Result<Value> {
+        self.get(&format!("/integration/certifications/{id}")).await
+    }
+    pub async fn submit_certification(
+        &self,
+        id: Uuid,
+        row_version: i64,
+        evidence: &CertificationEvidence,
+    ) -> Result<Value> {
+        self.post(
+            &format!("/integration/certifications/{id}/submit"),
+            json!({"row_version":row_version,"evidence":evidence}),
+            None,
+        )
+        .await
+    }
+    pub async fn preview_catalog_migration(
+        &self,
+        source_distributor: &str,
+        items: &[Value],
+    ) -> Result<Value> {
+        self.post(
+            "/catalog-migrations/preview",
+            json!({"source_distributor":source_distributor,"items":items}),
+            None,
+        )
+        .await
+    }
+    pub async fn queue_catalog_migration(
+        &self,
+        external_id: &str,
+        source_distributor: &str,
+        items: &[Value],
+        key: &str,
+    ) -> Result<IdResult> {
+        self.post("/catalog-migrations",json!({"external_id":external_id,"source_distributor":source_distributor,"items":items}),Some(key)).await
+    }
+    pub async fn verify_catalog_migration(
+        &self,
+        id: Uuid,
+        offset: u16,
+        limit: u16,
+    ) -> Result<Value> {
+        self.get(&format!(
+            "/catalog-migrations/{id}/verification?offset={offset}&limit={limit}"
+        ))
+        .await
+    }
     /// Fetch a bounded page, preserving opaque cursors as strings. Save the next
     /// cursor only after processing its rows; monetary JSON values remain strings.
     pub async fn page<T: DeserializeOwned>(
@@ -810,4 +1495,84 @@ pub fn verify_webhook(
     mac.update(b".");
     mac.update(raw);
     mac.verify_slice(&bytes).is_ok()
+}
+
+/// An authenticated stream intentionally has no Debug implementation.
+pub struct ChangeStream {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+impl ChangeStream {
+    pub async fn next_event(&mut self) -> Result<Option<ChangeEvent>> {
+        loop {
+            let lf = self
+                .buffer
+                .windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|i| (i, 2));
+            let crlf = self
+                .buffer
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| (i, 4));
+            if let Some((end, width)) = lf.into_iter().chain(crlf).min_by_key(|p| p.0) {
+                let raw = self.buffer.drain(..end + width).collect::<Vec<_>>();
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| Error::local("SDK_STREAM_INVALID", "Invalid UTF-8 event"))?;
+                let mut event = "message".to_owned();
+                let mut id = None;
+                let mut data = Vec::new();
+                for line in text.lines() {
+                    if let Some(v) = line.strip_prefix("event:") {
+                        event = v.trim_start().to_owned();
+                    } else if let Some(v) = line.strip_prefix("id:") {
+                        id = Some(v.trim_start().to_owned());
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        data.push(v.strip_prefix(' ').unwrap_or(v));
+                    }
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                let data: Value = serde_json::from_str(&data.join("\n"))
+                    .map_err(|_| Error::local("SDK_STREAM_INVALID", "Invalid event JSON"))?;
+                if matches!(event.as_str(), "changes" | "checkpoint")
+                    && (id.as_deref().is_none_or(|id| {
+                        id.is_empty()
+                            || id.len() > 19
+                            || !id.bytes().all(|b| b.is_ascii_digit())
+                            || id.parse::<i64>().is_err()
+                    }) || id.as_deref() != data["next_after"].as_str())
+                {
+                    return Err(Error::local(
+                        "SDK_STREAM_CURSOR_MISMATCH",
+                        "Event ID differs from the page cursor",
+                    ));
+                }
+                return Ok(Some(ChangeEvent { event, id, data }));
+            }
+            match self.response.chunk().await.map_err(|_| {
+                Error::local(
+                    "SDK_STREAM_TRANSPORT",
+                    "Stream ended; resume from the last processed cursor",
+                )
+            })? {
+                Some(chunk) => {
+                    if self.buffer.len() + chunk.len() > 1024 * 1024 {
+                        return Err(Error::local("SDK_STREAM_TOO_LARGE", "Event exceeds 1 MiB"));
+                    }
+                    self.buffer.extend_from_slice(&chunk);
+                }
+                None => {
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(Error::local(
+                        "SDK_STREAM_INCOMPLETE",
+                        "Incomplete event; resume from the last processed cursor",
+                    ));
+                }
+            }
+        }
+    }
 }

@@ -288,3 +288,419 @@ async fn file_push_streams_to_storage_without_forwarding_api_credentials() {
     assert_eq!(counts.tokens.load(Ordering::SeqCst), 1);
     assert_eq!(counts.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn lifecycle_sdk_preserves_uri_and_metadata_preconditions() {
+    use audeniq_b2b_sdk::{IntegrationCertification, PageUri, PreReleaseSettings};
+    use axum::http::{Method, Uri};
+    async fn lifecycle(
+        method: Method,
+        uri: Uri,
+        h: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        let value: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        match (method.as_str(), uri.path()) {
+            ("PUT", p) if p.ends_with("/smart-link/uri") => {
+                assert_eq!(
+                    value,
+                    json!({"expected_slug":"stable-old","handle":"stable-new"})
+                );
+            }
+            ("PUT", p) if p.ends_with("/pre-release") => {
+                assert_eq!(value["row_version"], 7);
+                assert_eq!(value["preorder_start"], "2027-03-01");
+            }
+            ("DELETE", p) if p.ends_with("/pre-release") => {
+                assert_eq!(value, json!({"row_version":8}));
+            }
+            ("POST", p) if p.ends_with("/integration/certifications") => {
+                assert_eq!(value["protocols"], json!(["API", "DDEX"]));
+                assert_eq!(value["directions"], json!(["PUSH", "PULL"]));
+            }
+            _ => panic!("Unexpected SDK request: {method} {uri}"),
+        }
+        Json(json!({"id":"00000000-0000-4000-8000-000000000001","saved":true}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/{*rest}", axum::routing::any(lifecycle))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = Client::new(&base, "client", "secret").unwrap();
+    let release = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
+    client
+        .set_release_link_uri(
+            release,
+            &PageUri {
+                expected_slug: "stable-old".into(),
+                handle: "stable-new".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .save_pre_release_settings(
+            release,
+            &PreReleaseSettings {
+                row_version: 7,
+                preorder_start: Some("2027-03-01".into()),
+                preview_starts: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    client.clear_pre_release_settings(release, 8).await.unwrap();
+    client
+        .create_certification(&IntegrationCertification {
+            external_id: "partner-v1".into(),
+            protocols: vec!["API".into(), "DDEX".into()],
+            directions: vec!["PUSH".into(), "PULL".into()],
+        })
+        .await
+        .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn headless_confirmation_and_signer_credentials_use_json_bodies() {
+    async fn session(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(body, json!({"token":"private-session-token"}));
+        Json(json!({"status":"PENDING"}))
+    }
+    async fn execute(Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(
+            body,
+            json!({"confirmation_token":"immutable-intent-token","confirmed":true})
+        );
+        Json(json!({"status":"SUCCEEDED"}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/signing-sessions/view", post(session))
+        .route("/v1/apps/b2b/actions", post(execute))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = Client::new(&base, "client", "secret").unwrap();
+    assert_eq!(
+        client
+            .signing_session("private-session-token")
+            .await
+            .unwrap()["status"],
+        "PENDING"
+    );
+    assert_eq!(
+        client
+            .execute_business_action("immutable-intent-token")
+            .await
+            .unwrap()["status"],
+        "SUCCEEDED"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn business_submission_and_evidence_download_preserve_the_api_contract() {
+    use audeniq_b2b_sdk::{BusinessEvidence, BusinessProfile, BusinessVerificationSubmission};
+    use sha2::Digest;
+    let submission = uuid::Uuid::from_u128(1);
+    let asset = uuid::Uuid::from_u128(2);
+    async fn submit(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(body["expected_version"], 0);
+        assert_eq!(body["profile"]["country"], "KR");
+        assert!(body.get("status").is_none());
+        Json(json!({"status":"SUBMITTED","business_verified":false}))
+    }
+    async fn proof(h: HeaderMap) -> &'static str {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        "%PDF-1.4 evidence"
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/company/business-verifications", post(submit))
+        .route(
+            "/v1/apps/b2b/company/business-verifications/{id}/evidence/{asset}",
+            get(proof),
+        )
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let input = BusinessVerificationSubmission {
+        external_id: "company-1".into(),
+        expected_version: 0,
+        profile: BusinessProfile {
+            country: "KR".into(),
+            entity_type: "CORPORATION".into(),
+            legal_name: "Company".into(),
+            registration_number: "1234567891".into(),
+            corporation_number: Some("1101110000002".into()),
+            representative_name: "Representative".into(),
+            registered_address: "Registered address".into(),
+        },
+        evidence: vec![BusinessEvidence {
+            role: "BUSINESS_REGISTRATION".into(),
+            asset_id: asset,
+        }],
+    };
+    assert_eq!(
+        client.submit_business_verification(&input).await.unwrap()["status"],
+        "SUBMITTED"
+    );
+    let sha = sha2::Sha256::digest(b"%PDF-1.4 evidence")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        client
+            .download_business_evidence(submission, asset, &sha)
+            .await
+            .unwrap(),
+        b"%PDF-1.4 evidence"
+    );
+    assert_eq!(
+        client
+            .download_business_evidence(submission, asset, &"0".repeat(64))
+            .await
+            .unwrap_err()
+            .code,
+        "SDK_EVIDENCE_DIGEST_MISMATCH"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn support_attachments_and_filtered_changes_use_authenticated_contracts() {
+    use audeniq_b2b_sdk::{ChangeFilters, SupportAttachmentInput, SupportTicketInput};
+    async fn create(h: HeaderMap, Json(v): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(h["idempotency-key"], "support-file-request-1");
+        assert_eq!(v["attachments"][0]["file_name"], "screenshot.pdf");
+        Json(json!({"id":"receipt","message_id":"message"}))
+    }
+    async fn changes(
+        h: HeaderMap,
+        axum::extract::Query(q): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+    ) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(q["resource_types"], "release,inquiry");
+        assert_eq!(q["operations"], "update");
+        assert_eq!(q["after"], "9");
+        Json(json!({"items":[],"next_after":"10","has_more":false}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/support/tickets", post(create))
+        .route("/v1/apps/b2b/sync/changes", get(changes))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let input = SupportTicketInput {
+        category: "OTHER".into(),
+        subject: "Support".into(),
+        body: "Please inspect the evidence.".into(),
+        release_id: None,
+        external_id: None,
+        attachments: vec![SupportAttachmentInput {
+            asset_id: uuid::Uuid::from_u128(1),
+            file_name: "screenshot.pdf".into(),
+        }],
+    };
+    client
+        .create_support_ticket(&input, "support-file-request-1")
+        .await
+        .unwrap();
+    let filters = ChangeFilters {
+        resource_types: vec!["release".into(), "inquiry".into()],
+        operations: vec!["update".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        client.changes(&filters, Some("9"), None, 50).await.unwrap()["next_after"],
+        "10"
+    );
+    task.abort();
+}
+#[tokio::test]
+async fn sse_client_parses_comments_multiline_json_and_reconnection_ids() {
+    use audeniq_b2b_sdk::ChangeFilters;
+    async fn stream(
+        h: HeaderMap,
+        axum::extract::Query(q): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+    ) -> impl axum::response::IntoResponse {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(h["accept"], "text/event-stream");
+        assert_eq!(q["after"], "9");
+        assert!(!q.contains_key("access_token"));
+        (
+            [("content-type", "text/event-stream")],
+            ": keep-alive\n\nid: 10\nevent: changes\ndata: {\"next_after\":\"10\",\ndata: \"items\":[]}\n\nevent: end\r\ndata: {\"reason\":\"lifetime\"}\r\n\r\n",
+        )
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/sync/stream", get(stream))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut stream = client
+        .change_stream(&ChangeFilters::default(), Some("9"), 50)
+        .await
+        .unwrap();
+    let page = stream.next_event().await.unwrap().unwrap();
+    assert_eq!(page.event, "changes");
+    assert_eq!(page.id.as_deref(), Some("10"));
+    assert_eq!(page.data["next_after"], "10");
+    assert_eq!(stream.next_event().await.unwrap().unwrap().event, "end");
+    assert!(stream.next_event().await.unwrap().is_none());
+    assert_eq!(
+        client
+            .change_stream(&ChangeFilters::default(), Some("not-a-cursor"), 50)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "SDK_CURSOR_INVALID"
+    );
+    task.abort();
+}
+#[tokio::test]
+async fn sse_client_refuses_mismatched_cursors() {
+    async fn stream() -> impl axum::response::IntoResponse {
+        (
+            [("content-type", "text/event-stream")],
+            "id: 11\nevent: checkpoint\ndata: {\"next_after\":\"12\",\"items\":[]}\n\n",
+        )
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/sync/stream", get(stream))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut stream = client
+        .change_stream(&Default::default(), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.next_event().await.unwrap_err().code,
+        "SDK_STREAM_CURSOR_MISMATCH"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn ddex_profiles_and_exact_version_pins_are_sent_without_xml_conversion() {
+    use audeniq_b2b_sdk::{DdexMessage, DdexProfile, ErnIntake};
+    async fn profiles() -> Json<Value> {
+        Json(
+            json!({"profiles":[{"profile":"ERN_432","namespace":"http://ddex.net/xml/ern/432","version":"4.3.2","validation":"FULL_OFFLINE_XSD","message_types":["NewReleaseMessage","PurgeReleaseMessage"],"native_release_intake":true,"outbound_generation":false,"latest_recommended_ern":true}],"recommended_ern_profile":"ERN_432","native_intake_message_types":["NewReleaseMessage"],"max_xml_bytes":8388608}),
+        )
+    }
+    async fn pinned(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer test-token");
+        assert_eq!(body["expected_profile"], "ERN_432");
+        assert_eq!(body["xml"], "<exact-original-xml/>");
+        Json(json!({"id":"00000000-0000-0000-0000-000000000001","profile":"ERN_432"}))
+    }
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route("/v1/apps/b2b/ddex/profiles", get(profiles))
+        .route("/v1/apps/b2b/ddex/messages/validate", post(pinned))
+        .route("/v1/apps/b2b/ddex/messages", post(pinned))
+        .route("/v1/apps/b2b/ddex/validate", post(pinned))
+        .route("/v1/apps/b2b/ddex/intakes", post(pinned))
+        .with_state(Counts::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(
+        &format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap()),
+        "client",
+        "secret",
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let capabilities = client.ddex_capabilities().await.unwrap();
+    assert_eq!(capabilities.recommended_ern_profile, DdexProfile::Ern432);
+    assert_eq!(capabilities.profiles[0].version, "4.3.2");
+    assert!(!capabilities.profiles[0].outbound_generation);
+    client
+        .validate_ddex_message_for(DdexProfile::Ern432, "<exact-original-xml/>")
+        .await
+        .unwrap();
+    let message = DdexMessage {
+        external_id: "example".into(),
+        xml: "<exact-original-xml/>".into(),
+        release_id: None,
+    };
+    client
+        .receive_ddex_message_for(DdexProfile::Ern432, &message, "version-pin-archive")
+        .await
+        .unwrap();
+    let intake = ErnIntake {
+        xml: message.xml,
+        assets: Default::default(),
+        artists: Default::default(),
+        label_id: None,
+    };
+    client
+        .validate_ern_for(DdexProfile::Ern432, &intake)
+        .await
+        .unwrap();
+    client
+        .queue_ern_for(DdexProfile::Ern432, &intake, "version-pin-intake")
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&DdexProfile::Ern382).unwrap(),
+        "\"ERN_382\""
+    );
+    task.abort();
+}
