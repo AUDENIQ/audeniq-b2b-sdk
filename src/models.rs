@@ -237,3 +237,41 @@ pub struct DdexMessage {
     pub xml: String,
     pub release_id: Option<Uuid>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DdexTargetVersion {
+    pub id: Uuid,
+    pub row_version: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DdexApplication {
+    pub releases: Vec<DdexTargetVersion>,
+    pub dsp: Option<String>,
+    pub lyrics_language: Option<String>,
+    #[serde(default)]
+    pub resource_mappings: std::collections::BTreeMap<String, Uuid>,
+    pub confirmation: Option<String>,
+}
+impl MediaIntake {
+    /// Customer-owned S3/R2/GCS/Azure storage uses its final signed HTTPS GET
+    /// URL. Never pass long-lived storage keys or an S3 multipart ETag as SHA-256.
+    pub fn pull_https(
+        external_id: String,
+        kind: String,
+        content_type: String,
+        size_bytes: i64,
+        sha256: String,
+        source_url: String,
+    ) -> Self {
+        Self {
+            protocol: "API".into(),
+            direction: "PULL".into(),
+            external_id,
+            kind,
+            content_type,
+            size_bytes,
+            sha256,
+            source_url: Some(source_url),
+        }
+    }
+}
