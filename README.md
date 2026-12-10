@@ -2,11 +2,11 @@
 
 Server-side asynchronous Rust client. Keep client secrets in the integrating company's secret manager, never a browser or mobile application.
 
-This workspace crate is not yet published to crates.io. For a reproducible integration, pin the Git revision or vendor the crate:
+This crate is not yet published to crates.io. For a reproducible integration, pin the Git tag or vendor the crate:
 
 ```toml
 [dependencies]
-audeniq-b2b-sdk = { path = "../audeniq/crates/b2b-sdk" }
+audeniq-b2b-sdk = { git = "https://github.com/AUDENIQ/audeniq-b2b-sdk.git", tag = "v0.9.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
