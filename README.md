@@ -86,3 +86,9 @@ Schema validation/retention, native release intake and DSP output are distinct
 capabilities. Check `native_intake_message_types` and `outbound_generation`;
 a valid PurgeReleaseMessage is evidence, not an automatic cancellation command.
 Native intake still needs registered asset UUIDs and explicit artist mappings.
+
+## License
+
+AUDENIQ B2B SDK License — see [LICENSE.md](LICENSE.md). The source is
+public for inspection. Use requires a valid AUDENIQ B2B partner agreement;
+free or unrestricted use is not permitted.
