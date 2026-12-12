@@ -2,7 +2,9 @@
 //! browser. Writes retry automatically only through explicitly receipt-backed
 //! methods. Monetary values remain exact strings. See examples/fromband.rs.
 pub mod models;
+mod partner;
 pub use models::*;
+pub use partner::*;
 use reqwest::{Client as Http, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -18,6 +20,7 @@ use uuid::Uuid;
 pub struct Client {
     inner: Arc<Inner>,
     employee: Option<Uuid>,
+    sandbox_only: bool,
 }
 struct Inner {
     http: Http,
@@ -531,6 +534,7 @@ impl Client {
             .map_err(|_| Error::local("SDK_HTTP_INIT", "HTTP stream client unavailable"))?;
         Ok(Self {
             employee: None,
+            sandbox_only: false,
             inner: Arc::new(Inner {
                 http,
                 stream_http,
@@ -547,6 +551,7 @@ impl Client {
         Self {
             inner: self.inner.clone(),
             employee: Some(id),
+            sandbox_only: self.sandbox_only,
         }
     }
     fn url(&self, path: &str) -> Result<Url> {
@@ -638,6 +643,12 @@ impl Client {
         receipt: bool,
     ) -> Result<T> {
         let url = self.url(path)?;
+        if self.sandbox_only
+            && (!url.path().starts_with("/v1/apps/b2b/sandbox/")
+                || url.path().contains("/webhooks/"))
+        {
+            return Err(Error::local("SDK_SANDBOX_ONLY", "Simulator routes only"));
+        }
         if key.is_some_and(|k| !(8..=120).contains(&k.len()) || k.chars().any(char::is_control)) {
             return Err(Error::local(
                 "SDK_KEY_INVALID",
@@ -653,6 +664,9 @@ impl Client {
                 .http
                 .request(method.clone(), url.clone())
                 .bearer_auth(&token);
+            if self.sandbox_only {
+                request = request.header("audeniq-sandbox", "true");
+            }
             if let Some(body) = body {
                 request = request.json(body);
             }
@@ -713,6 +727,12 @@ impl Client {
                     request_id,
                     details: e.get("details").cloned().unwrap_or(Value::Null),
                 });
+            }
+            if self.sandbox_only && (value["sandbox"] != true || value["livemode"] != false) {
+                return Err(Error::local(
+                    "SDK_RESPONSE_INVALID",
+                    "Missing simulator response markers",
+                ));
             }
             return serde_json::from_value(value).map_err(|_| Error {
                 status: Some(status.as_u16()),

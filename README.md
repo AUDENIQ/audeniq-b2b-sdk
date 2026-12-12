@@ -92,3 +92,44 @@ Native intake still needs registered asset UUIDs and explicit artist mappings.
 AUDENIQ B2B SDK License — see [LICENSE.md](LICENSE.md). The source is
 public for inspection. Use requires a valid AUDENIQ B2B partner agreement;
 free or unrestricted use is not permitted.
+
+## 0.10.0 development branch
+
+The v0.9.0 pin above does not include these additions. Use the matching
+0.10.0 source bundle as a path dependency. Requires the corresponding API update.
+
+```rust,no_run
+use audeniq_b2b_sdk::SandboxClient;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let sandbox = SandboxClient::new(
+        "https://api.audeniq.com/v1/apps/b2b",
+        std::env::var("CLIENT_ID")?, std::env::var("CLIENT_SECRET")?,
+    )?;
+    let mut session = sandbox.create("delivery_failure").await?;
+    while !session.complete {
+        session = sandbox.advance(&session).await?;
+        let event = sandbox.preview_event(session.id).await?;
+        println!("{} {}", event.event_type, event.data.state);
+    }
+    sandbox.close(&session).await?;
+    Ok(())
+}
+```
+
+Use `scenarios()` and `fixtures()` for discovery. Recover with `sessions()` or
+`session(id)` after a timeout or HTTP 409. Closing removes only the test session.
+The wrapper exposes no live methods or outbound webhook dispatch. It sends
+`Audeniq-Sandbox: true` after authentication. Credentials retain their original scopes.
+
+On the live `Client`, use `preview_submission(id, &declarations)` to inspect
+`blocking` and show the full application to the artist. A ready preview still
+requires a confirmation token and explicit artist approval. Never log the token.
+`release_statuses(&ids)` reads review, corrections and DSP
+status for 1–50 releases with releases:read. Match each item's `outcome` against
+`Outcome::Result(status)` or `Outcome::Error(code)`. `submit_releases(&entries)`
+starts **real review** with releases:write and releases:submit. Supply distinct
+keys, valid preview tokens and the exact declarations explicitly confirmed by
+each artist. Inspect every receipt even on HTTP 200. Reconcile uncertain writes
+before retrying with the same keys and unchanged input.

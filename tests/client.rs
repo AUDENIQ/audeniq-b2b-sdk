@@ -704,3 +704,146 @@ async fn ddex_profiles_and_exact_version_pins_are_sent_without_xml_conversion() 
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn sandbox_is_marked_and_uses_the_returned_version() {
+    let id = uuid::Uuid::nil();
+    let snapshot = json!({"id":id,"scenario":"takedown","state":"DRAFT","row_version":3,"next_action":"submit","complete":false,"event_type":"sandbox.release.status_changed","expires_at":"2027-01-01T00:00:00Z","fixtures":{},"sandbox":true,"livemode":false});
+    let initial = snapshot.clone();
+    let app = Router::new()
+        .route("/v1/apps/b2b/token", post(token))
+        .route(
+            "/v1/apps/b2b/sandbox/sessions",
+            get(move |h: HeaderMap| async move {
+                assert_eq!(h["audeniq-sandbox"], "true");
+                Json(json!({"sandbox":true,"livemode":false,"remaining":19,"items":[initial]}))
+            }),
+        )
+        .route(
+            "/v1/apps/b2b/sandbox/sessions/{id}/advance",
+            post(move |h: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(h["audeniq-sandbox"], "true");
+                assert_eq!(body, json!({"row_version":3,"action":"submit"}));
+                let mut next = snapshot;
+                next["row_version"] = json!(4);
+                Json(next)
+            }),
+        )
+        .route(
+            "/v1/apps/b2b/sandbox/sessions/{id}/close",
+            post(move |h: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(h["audeniq-sandbox"], "true");
+                assert_eq!(body, json!({"row_version":4}));
+                Json(json!({"sandbox":true,"livemode":false,"id":id,"closed":true}))
+            }),
+        )
+        .route(
+            "/v1/apps/b2b/sandbox/fixtures",
+            get(|| async { Json(json!({"sandbox":true,"livemode":true})) }),
+        )
+        .with_state(Counts::default());
+    let (client, task) = partner_mock(app).await;
+    let sandbox = client.sandbox();
+    let sessions = sandbox.sessions().await.unwrap();
+    assert_eq!(sessions.remaining, 19);
+    let next = sandbox.advance(&sessions.items[0]).await.unwrap();
+    sandbox.close(&next).await.unwrap();
+    assert_eq!(
+        sandbox.fixtures().await.unwrap_err().code,
+        "SDK_RESPONSE_INVALID"
+    );
+    task.abort();
+}
+
+async fn partner_mock(app: Router) -> (Client, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/apps/b2b", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (Client::new(&base, "client", "secret").unwrap(), task)
+}
+
+#[tokio::test]
+async fn live_batches_validate_before_sending_and_keep_per_item_errors() {
+    use audeniq_b2b_sdk::{Declarations, Outcome, Submission};
+    let id = uuid::Uuid::nil();
+    let other = uuid::Uuid::from_u128(1);
+    let counts = Counts::default();
+    let app=Router::new()
+        .route("/v1/apps/b2b/token",post(token))
+        .route("/v1/apps/b2b/bulk/releases/status",post(move |h:HeaderMap,Json(body):Json<Value>|async move {
+            assert!(!h.contains_key("audeniq-sandbox"));
+            assert_eq!(body,json!({"release_ids":[id,other]}));
+            Json(json!({"items":[{"release_id":id,"result":{"title":"Test","status":"DRAFT","corrections_required":[],"delivery_status_by_dsp":{},"live_status_by_dsp":{}}},{"release_id":other,"error":"NOT_FOUND"}]}))
+        }))
+        .route("/v1/apps/b2b/bulk/submit",post(move |Json(body):Json<Value>|async move {
+            let item=&body["items"][0];
+            assert_eq!(item["data"]["artist_confirmed"],true);
+            assert_eq!(item["data"]["declarations"]["is_cover"],true);
+            Json(json!({"items":[{"key":item["key"],"error":"CONFIRMATION_INVALID"}]}))
+        }))
+        .with_state(counts.clone());
+    let (client, task) = partner_mock(app).await;
+    let mut entries = [Submission {
+        key: "partner-0001".into(),
+        release_id: id,
+        confirmation_token: "a".repeat(20),
+        artist_confirmed: false,
+        declarations: Declarations {
+            rights_confirmed: true,
+            adult_confirmed: true,
+            is_cover: true,
+            is_remix: false,
+            contains_samples: false,
+            ai_involved: false,
+            explicit_content: false,
+        },
+    }];
+    assert_eq!(
+        client.submit_releases(&entries).await.unwrap_err().code,
+        "SDK_CONFIRMATION_REQUIRED"
+    );
+    assert!(client.release_statuses(&[id; 51]).await.is_err());
+    assert_eq!(counts.tokens.load(Ordering::SeqCst), 0);
+    let items = client.release_statuses(&[id, other]).await.unwrap();
+    assert!(matches!(&items[0].outcome,Outcome::Result(r) if r.status=="DRAFT"));
+    assert!(matches!(&items[1].outcome,Outcome::Error(code) if code=="NOT_FOUND"));
+    entries[0].artist_confirmed = true;
+    let results = client.submit_releases(&entries).await.unwrap();
+    assert!(matches!(&results[0].outcome,Outcome::Error(code) if code=="CONFIRMATION_INVALID"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn preview_encodes_declarations_without_assuming_a_token() {
+    use audeniq_b2b_sdk::Declarations;
+    let app=Router::new()
+        .route("/v1/apps/b2b/token",post(token))
+        .route("/v1/apps/b2b/releases/{id}/submission/preview",get(|axum::extract::Query(q):axum::extract::Query<std::collections::HashMap<String,String>>|async move {
+            let declarations:Value=serde_json::from_str(&q["declarations"]).unwrap();
+            assert_eq!(declarations["contains_samples"],true);
+            Json(json!({"ready_to_submit":false,"blocking":[{"code":"RIGHTS"}],"title":"Example"}))
+        }))
+        .with_state(Counts::default());
+    let (client, task) = partner_mock(app).await;
+    let preview = client
+        .preview_submission(
+            uuid::Uuid::nil(),
+            &Declarations {
+                rights_confirmed: false,
+                adult_confirmed: true,
+                is_cover: false,
+                is_remix: false,
+                contains_samples: true,
+                ai_involved: false,
+                explicit_content: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!preview.ready_to_submit);
+    assert!(preview.confirmation_token.is_none());
+    assert_eq!(preview.application["title"], "Example");
+    task.abort();
+}
