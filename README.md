@@ -2,11 +2,11 @@
 
 Server-side asynchronous Rust client. Keep client secrets in the integrating company's secret manager, never a browser or mobile application.
 
-This crate is not yet published to crates.io. For a reproducible integration, pin the Git tag or vendor the crate:
+This crate is not yet published to crates.io. Extract the verified 0.10.0 source bundle into vendor/audeniq-b2b-sdk:
 
 ```toml
 [dependencies]
-audeniq-b2b-sdk = { git = "https://github.com/AUDENIQ/audeniq-b2b-sdk.git", tag = "v0.9.0" }
+audeniq-b2b-sdk = { path = "vendor/audeniq-b2b-sdk", version = "=0.10.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -93,10 +93,9 @@ AUDENIQ B2B SDK License — see [LICENSE.md](LICENSE.md). The source is
 public for inspection. Use requires a valid AUDENIQ B2B partner agreement;
 free or unrestricted use is not permitted.
 
-## 0.10.0 development branch
+## 0.10.0 sandbox and release management
 
-The v0.9.0 pin above does not include these additions. Use the matching
-0.10.0 source bundle as a path dependency. Requires the corresponding API update.
+Use test-only credentials issued by AUDENIQ for sandbox sessions. Requires the corresponding API update.
 
 ```rust,no_run
 use audeniq_b2b_sdk::SandboxClient;
